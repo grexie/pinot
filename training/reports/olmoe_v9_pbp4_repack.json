@@ -1,0 +1,23 @@
+{
+  "src_path": "~/.solid/sommelier/olmoe-1b-7b__0.1.0-q4.clustered.pinot",
+  "dst_path": "~/.solid/sommelier/olmoe_v9_pbp4.pinot",
+  "total_experts": 1024,
+  "hessian_weighted": true,
+  "level_weights": [
+    0.5,
+    0.4,
+    0.1
+  ],
+  "gamma_q2": 0.9,
+  "gamma_q3": 0.99,
+  "p2_section_offset": 307834880,
+  "p3_section_offset": 2321100800,
+  "p4_section_offset": 3126407168,
+  "p2_total_bytes": 2013265920,
+  "p3_total_bytes": 805306368,
+  "p4_total_bytes": 805306368,
+  "src_expert_bytes": 4026531840,
+  "dst_expert_bytes": 3623878656,
+  "compression_ratio": 1.1111111111111112,
+  "elapsed_secs": 25.739671084
+}

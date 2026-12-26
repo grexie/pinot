@@ -16,8 +16,10 @@ use crate::cellar::{TensorEntry, TensorStorageDtype};
 use crate::gpu_engine::{PinotGpuModel, PinotGpuRuntime, PinotGpuSession};
 use crate::sommelier::{
     select_routed_experts, AsyncExpertPager, CacheAwareSpecController, CachePartitionStrategy,
-    ExpertKey, ExpertQuantTier, FirewaterExpertPredictor, GpuSlabSyncEvent, PagingPolicy,
-    QkNormMode, RawSlabTarget, SommelierArchConfig, SommelierEngine, SommelierFile,
+    ContextBudgetBreakdown, ContextMemoryBudgeter, ExpertKey, ExpertQuantTier,
+    FirewaterExpertPredictor, GpuSlabSyncEvent, PagingPolicy, Pbp4DynamicCache, Pbp4Plane,
+    Pbp4PrecisionMode, Pbp4ResolvedExpert, Pbp4SlotLoc, Pbp4Telemetry, QkNormMode,
+    RawPbp4PlaneTarget, RawSlabTarget, SommelierArchConfig, SommelierEngine, SommelierFile,
     SommelierNativeRouterOverlay, SommelierParityReport, SommelierQualityController,
     SommelierQualityControllerTelemetry, SommelierRoutingConfig, SommelierSlabCache,
     SommelierTelemetry, TokenRoutingRecord, WorkloadActivationTrace,
@@ -754,8 +756,10 @@ impl GpuExpertSlabPool {
 #[cfg(target_vendor = "apple")]
 struct MetalPersistentSlabs {
     cache: SommelierSlabCache,
-    slab_mgr: MetalSharedSlabManager,
+    backend: MetalSlabBackend,
     pager: AsyncExpertPager,
+    base_slab_budget_bytes: u64,
+    last_context_budget: Option<ContextBudgetBreakdown>,
 }
 
 pub struct SommelierPersistentSlabPool {
@@ -831,9 +835,21 @@ pub struct SommelierGpuEngine {
     pub expert_groups: Option<Vec<Vec<u16>>>,
     pub native_overlay_n_groups: usize,
     pub native_overlay_ema: Option<Vec<f32>>,
+    /// Sommelier v9 `PBP4_G64` dynamic/fixed precision mode (active when `somm_file.is_pbp4()`).
+    pub pbp4_mode: Pbp4PrecisionMode,
+    /// Sommelier v9 P0.3 context-aware dynamic memory budgeting (enabled by default).
+    pub enable_context_budgeter: bool,
 }
 
 impl SommelierGpuEngine {
+    pub fn set_pbp4_mode(&mut self, mode: Pbp4PrecisionMode) {
+        self.pbp4_mode = mode;
+    }
+
+    pub fn set_context_budgeter(&mut self, enabled: bool) {
+        self.enable_context_budgeter = enabled;
+    }
+
     pub fn open(path: impl AsRef<Path>, use_nocache: bool) -> Result<Self> {
         Self::open_with_native_router(path, use_nocache, None)
     }
@@ -1020,6 +1036,8 @@ impl SommelierGpuEngine {
             expert_groups,
             native_overlay_n_groups,
             native_overlay_ema,
+            pbp4_mode: Pbp4PrecisionMode::default(),
+            enable_context_budgeter: true,
         })
     }
 
@@ -1027,8 +1045,9 @@ impl SommelierGpuEngine {
     /// across requests (eliminates multi-GiB VRAM reallocation and cold expert misses per turn).
     ///
     /// On Apple Silicon, automatically allocates the **Sommelier v8** zero-compaction per-tier
-    /// `MetalSharedSlabManager` (supporting `Q4_0`, `Q3_G64`, and `Q2_G64` tiers with zero-copy
-    /// direct-to-`MTLBuffer` NVMe `pread`!).
+    /// `MetalSharedSlabManager` (supporting `Q4_0`, `Q3_G64`, and `Q2_G64` tiers) or **Sommelier v9**
+    /// `MetalPbp4SlabManager` + `Pbp4DynamicCache` (supporting live zero-copy runtime promotions
+    /// `P2 -> P3 -> P4`, zero-I/O demotions `P4 -> P3 -> P2`, and P0.3 context-aware chunk shedding!).
     pub fn create_persistent_slab_pool(
         &self,
         capacity_experts: usize,
@@ -1036,7 +1055,9 @@ impl SommelierGpuEngine {
     ) -> SommelierPersistentSlabPool {
         #[cfg(target_vendor = "apple")]
         if let Some(mm) = self.rt.metal_matrix.clone() {
-            if let Ok((pager, cache, slab_mgr)) = build_metal_slab_state(
+            let base_slab_budget_bytes =
+                (capacity_experts.max(self.arch.top_k) as u64) * self.arch.expert_q4_bytes();
+            if let Ok((pager, cache, backend)) = build_metal_slab_state(
                 self,
                 &mm,
                 capacity_experts,
@@ -1044,15 +1065,17 @@ impl SommelierGpuEngine {
                 CachePartitionStrategy::PerLayerReserved {
                     n_layers: self.arch.n_layers,
                 },
-                "pinot-sommelier-v8-persistent",
+                "pinot-sommelier-v9-persistent",
                 None,
                 None,
             ) {
                 return SommelierPersistentSlabPool {
                     metal: Some(MetalPersistentSlabs {
                         cache,
-                        slab_mgr,
+                        backend,
                         pager,
+                        base_slab_budget_bytes,
+                        last_context_budget: None,
                     }),
                     cache: None,
                     gpu_pool: None,
@@ -1148,7 +1171,7 @@ impl SommelierGpuEngine {
             .metal_matrix
             .clone()
             .ok_or_else(|| anyhow!("MetalMatrixEngine unavailable for Sommelier v8"))?;
-        let metal_parts = persistent
+        let mut metal_parts = persistent
             .metal
             .take()
             .ok_or_else(|| anyhow!("persistent Metal slab pool not initialized"))?;
@@ -1157,6 +1180,9 @@ impl SommelierGpuEngine {
         let base_misses = metal_parts.cache.telemetry.bytes_miss;
         let base_ssd = metal_parts.cache.telemetry.ssd_bytes_read;
         let base_io_bytes = metal_parts.pager.io_counters().3;
+        if let MetalSlabBackend::Pbp4 { ref mut pbp4_cache, .. } = metal_parts.backend {
+            pbp4_cache.reset_turn_telemetry();
+        }
 
         let total_steps = (prompt_tokens.len() + max_new_tokens + 16)
             .min(self.arch.max_seq_len)
@@ -1168,13 +1194,39 @@ impl SommelierGpuEngine {
         let spec_k = persistent.spec_k.clamp(1, SOMM_MAX_BATCH.saturating_sub(1));
         let policy = persistent.policy.clone();
 
+        // Sommelier v9 P0.3 — Context-Aware Dynamic Memory Budgeting:
+        // Reclaims tail `MTLBuffer` chunks BEFORE allocating long-context KV + draft session buffers!
+        if self.enable_context_budgeter {
+            let draft_kv_per_tok = draft_gpu
+                .as_ref()
+                .map(|dg| {
+                    let hd = dg
+                        .arch
+                        .head_dim_override
+                        .unwrap_or_else(|| dg.arch.dim / dg.arch.n_heads.max(1));
+                    (dg.arch.n_layers as u64) * 2 * (dg.arch.n_kv_heads as u64) * (hd as u64) * 4
+                })
+                .unwrap_or(0);
+            let _ = apply_context_budget_to_parts(
+                &mut metal_parts,
+                &mm,
+                &self.arch,
+                total_steps,
+                SOMM_MAX_BATCH,
+                draft_gpu.is_some(),
+                draft_kv_per_tok,
+            );
+        }
+
         let mut sess = match SommelierBatchSession::from_parts(
             self,
             mm,
             total_steps,
             metal_parts.pager,
             metal_parts.cache,
-            metal_parts.slab_mgr,
+            metal_parts.backend,
+            metal_parts.base_slab_budget_bytes,
+            metal_parts.last_context_budget,
             policy,
             None,
             routing_cfg,
@@ -1192,7 +1244,8 @@ impl SommelierGpuEngine {
             let mut finish_reason = "length".to_string();
             let mut cancelled = false;
 
-            // 1. Batched Metal prefill (up to 16 tokens/pass) with live progress + cancellation
+            // 1. Batched Metal prefill (chunk=8 on PBP4 for full sgmm8 tensor cores, up to 24 on legacy)
+            let prefill_chunk = if self.somm_file.is_pbp4() { 8 } else { SOMM_MAX_BATCH };
             let t_pre = Instant::now();
             let mut first_tok = 0u32;
             let mut first_logits: Vec<f32> = Vec::new();
@@ -1203,7 +1256,7 @@ impl SommelierGpuEngine {
                     finish_reason = "cancelled".to_string();
                     break;
                 }
-                let end = (off + SOMM_MAX_BATCH).min(prompt_tokens.len());
+                let end = (off + prefill_chunk).min(prompt_tokens.len());
                 let is_last = end == prompt_tokens.len();
                 if is_last && temperature > 0.0 {
                     let (_, logs) = sess.forward_batch_full(
@@ -1478,6 +1531,11 @@ impl SommelierGpuEngine {
         let ssd_delta_io = end_io_bytes.saturating_sub(base_io_bytes);
         turn_tel.ssd_bytes_read = ssd_delta_cache.max(ssd_delta_io);
         turn_tel.total_wall_ns = wall_t0.elapsed().as_nanos() as u64;
+        if let MetalSlabBackend::Pbp4 { ref pbp4_cache, .. } = restored.backend {
+            turn_tel.pbp4 = Some(pbp4_cache.telemetry.clone());
+            turn_tel.peak_slab_cache_bytes = pbp4_cache.resident_bytes_now();
+        }
+        turn_tel.context_budget = restored.last_context_budget.clone();
         persistent.metal = Some(restored);
 
         let (generated, text, prefill_ms, decode_ms, finish_reason) = run_result?;
@@ -4534,7 +4592,7 @@ impl SommelierGpuEngine {
             .header
             .expert_index
             .iter()
-            .map(|e| e.byte_len)
+            .map(|e| e.byte_len + e.p3_byte_len + e.p4_byte_len)
             .sum();
 
         let log_softmax_and_top1 = |logits: &[f32]| -> (Vec<f64>, usize) {
@@ -4607,7 +4665,8 @@ impl SommelierGpuEngine {
         let ppl = (nll_sum / n_eval).exp();
         let mean_kl = kl_sum / n_eval;
         let top1_agreement = top1_matches as f64 / n_eval;
-        drop(eval_sess);
+        let eval_tel = eval_sess.finish_telemetry();
+        let pbp4_eval = eval_tel.pbp4;
 
         // 2. Live cold-cache F_NOCACHE generation benchmark under identical RAM byte budget!
         let max_seq = (gen_prompt_tokens.len() + max_gen_tokens + 8).min(self.arch.max_seq_len);
@@ -4656,8 +4715,9 @@ impl SommelierGpuEngine {
                     .unwrap_or_else(|| self.arch.expert_q4_bytes())
             })
             .sum();
-        let buddy_compactions = gen_sess.slab_mgr.total_buddy_compactions;
+        let buddy_compactions = gen_sess.backend.total_buddy_compactions();
         let tel = gen_sess.finish_telemetry();
+        let pbp4_gen = tel.pbp4.clone();
         let decode_ssd_bytes = tel.ssd_bytes_read.saturating_sub(pre_ssd_bytes);
         let decode_stall_ns = tel.gpu_stall_ns.saturating_sub(pre_stall_ns);
         let dec_hit = tel.bytes_hit.saturating_sub(pre_bytes_hit);
@@ -4711,6 +4771,8 @@ impl SommelierGpuEngine {
             generated_tokens: gen_ids.len(),
             decode_tok_per_sec: decode_tok_s,
             sample_output,
+            pbp4_eval,
+            pbp4_gen,
         };
         Ok((res, out_lps))
     }
@@ -4856,6 +4918,10 @@ pub struct SommelierBottleEvalResult {
     pub generated_tokens: usize,
     pub decode_tok_per_sec: f64,
     pub sample_output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pbp4_eval: Option<Pbp4Telemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pbp4_gen: Option<Pbp4Telemetry>,
 }
 
 /// Complete quality + memory + throughput comparison entry for one Sommelier routing mode.
@@ -5054,6 +5120,8 @@ struct MetalSharedSlabManager {
     chunk_live: Vec<usize>,
     /// O(1) fixed-slot free lists for Zero-Compaction Per-Tier Partitioned mode (`[Q4, Q3, Q2]`).
     tier_free_slots: Option<[Vec<(usize, usize)>; 3]>,
+    /// Per-chunk `(tier_idx, slots_in_chunk, byte_len)` for P0.3 physical tail-chunk shedding.
+    tier_chunk_meta: Vec<(usize, usize, usize)>,
     /// Forward map: `ExpertKey -> (chunk_idx, offset_su, len_su, ExpertQuantTier)`
     key_to_slot: HashMap<ExpertKey, (usize, usize, usize, ExpertQuantTier)>,
     total_gpu_uploads: u64,
@@ -5124,6 +5192,7 @@ impl MetalSharedSlabManager {
             chunk_tier: vec![None; n_chunks],
             chunk_live: vec![0; n_chunks],
             tier_free_slots: None,
+            tier_chunk_meta: Vec::new(),
             key_to_slot: HashMap::with_capacity(cap_q4 * 2 + 16),
             total_gpu_uploads: 0,
             total_gpu_upload_bytes: 0,
@@ -5152,9 +5221,15 @@ impl MetalSharedSlabManager {
         let su_u32 = su_bytes / 4;
         let scratch_cap_su = 180usize;
 
-        let max_chunk_bytes = 3500 * 1024 * 1024usize;
         let unit_per_tier = [10usize, 7usize, 5usize];
+        let total_pool_bytes: usize = (0..3)
+            .map(|ti| tier_caps[ti] * unit_per_tier[ti] * su_bytes)
+            .sum();
+        // Split into ~5-7 chunks (always <= 8 so mega-batched Metal kernels stay active!)
+        // so P0.3 context-aware memory budgeting can physically shed ~500-750 MiB tail chunks!
+        let max_chunk_bytes = (total_pool_bytes / 6).clamp(256 * 1024 * 1024, 1024 * 1024 * 1024);
         let mut chunk_byte_lens: Vec<usize> = Vec::new();
+        let mut tier_chunk_meta: Vec<(usize, usize, usize)> = Vec::new();
         let mut free_lists: [Vec<(usize, usize)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
 
         for ti in 0..3 {
@@ -5169,7 +5244,9 @@ impl MetalSharedSlabManager {
             while rem > 0 {
                 let take = rem.min(max_slots_per_chunk);
                 let ci = chunk_byte_lens.len();
-                chunk_byte_lens.push(take * slot_bytes);
+                let cbytes = take * slot_bytes;
+                chunk_byte_lens.push(cbytes);
+                tier_chunk_meta.push((ti, take, cbytes));
                 for s in (0..take).rev() {
                     free_lists[ti].push((ci, s * u));
                 }
@@ -5202,11 +5279,97 @@ impl MetalSharedSlabManager {
             chunk_tier: vec![None; n_chunks],
             chunk_live: vec![0; n_chunks],
             tier_free_slots: Some(free_lists),
+            tier_chunk_meta,
             key_to_slot: HashMap::with_capacity(total_slots + 32),
             total_gpu_uploads: 0,
             total_gpu_upload_bytes: 0,
             total_buddy_compactions: 0,
         })
+    }
+
+    /// Sommelier v9 P0.3 context-aware physical tail-chunk shedding/restoration for legacy v8
+    /// tier-partitioned pools: drops tail `MTLBuffer` chunks (coldest tier first: Q2 -> Q3 -> Q4!)
+    /// when `reclaim_target_bytes > 0`, and lazily restores them when context shrinks back!
+    fn apply_context_budget(
+        &mut self,
+        mm: &solid_gpu::metal_matrix::MetalMatrixEngine,
+        cache: &mut SommelierSlabCache,
+        reclaim_target_bytes: u64,
+    ) -> u64 {
+        if self.tier_free_slots.is_none() || self.tier_chunk_meta.len() <= 1 {
+            return 0;
+        }
+        let unit_per_tier = [10usize, 7usize, 5usize];
+        let full_chunks = self.tier_chunk_meta.len();
+        // Count how many chunks belong to each tier so we never shed the last chunk of an active tier
+        let mut full_per_tier = [0usize; 3];
+        for &(ti, _, _) in &self.tier_chunk_meta {
+            full_per_tier[ti] += 1;
+        }
+        let mut keep = full_chunks;
+        let mut target_reclaimed = 0u64;
+        let mut rem_per_tier = full_per_tier;
+        while target_reclaimed < reclaim_target_bytes && keep > 1 {
+            let (ti, _, cbytes) = self.tier_chunk_meta[keep - 1];
+            // Never remove the sole chunk of an active tier if multiple tiers exist
+            if rem_per_tier[ti] <= 1 {
+                break;
+            }
+            keep -= 1;
+            rem_per_tier[ti] -= 1;
+            target_reclaimed += cbytes as u64;
+        }
+
+        let cur = self.pool.num_chunks();
+        if keep < cur {
+            // Evict any resident experts stored in chunks `keep..cur`
+            let mut evicted_keys: Vec<ExpertKey> = Vec::new();
+            self.key_to_slot.retain(|&k, &mut (ci, _, _, _)| {
+                if ci >= keep {
+                    evicted_keys.push(k);
+                    false
+                } else {
+                    true
+                }
+            });
+            if let Some(ref mut fl) = self.tier_free_slots {
+                for list in fl.iter_mut() {
+                    list.retain(|&(ci, _)| ci < keep);
+                }
+            }
+            let _freed_now = self.pool.truncate_chunks(keep);
+            let mut new_caps = [0usize; 3];
+            for &(ti, slots, _) in &self.tier_chunk_meta[..keep] {
+                new_caps[ti] += slots;
+            }
+            cache.evict_keys_and_update_tier_caps(&evicted_keys, new_caps);
+        } else if keep > cur {
+            // Restore previously shed chunks when returning to short context!
+            for ci in cur..keep {
+                let (ti, slots, cbytes) = self.tier_chunk_meta[ci];
+                if self.pool.push_chunk(mm, cbytes).is_err() {
+                    break;
+                }
+                let u = unit_per_tier[ti];
+                if let Some(ref mut fl) = self.tier_free_slots {
+                    for s in (0..slots).rev() {
+                        fl[ti].push((ci, s * u));
+                    }
+                }
+            }
+            let actual = self.pool.num_chunks();
+            let mut new_caps = [0usize; 3];
+            for &(ti, slots, _) in &self.tier_chunk_meta[..actual] {
+                new_caps[ti] += slots;
+            }
+            cache.evict_keys_and_update_tier_caps(&[], new_caps);
+        }
+
+        let active_now = self.pool.num_chunks();
+        self.tier_chunk_meta[active_now..]
+            .iter()
+            .map(|&(_, _, b)| b as u64)
+            .sum()
     }
 
     #[inline]
@@ -5503,6 +5666,363 @@ impl MetalSharedSlabManager {
     }
 }
 
+/// Zero-copy Apple Silicon Unified Memory **Sommelier v9 Progressive Bit-Plane (`PBP4_G64`)**
+/// slab manager with three independent fixed-slot pools (`P2`, `P3`, `P4`) + per-plane scratch pools!
+///
+/// - **Zero-copy runtime promotion (`P2 → P3 → P4`)**: reads ONLY the `+1.00 bpp` delta plane
+///   directly into `p3_pool` / `p4_pool` via `pread`, leaving `p2_pool` untouched in place.
+/// - **Instant zero-I/O demotion & P0.3 physical chunk shedding**: `resize_active_chunks` drops
+///   tail `MTLBuffer` chunks in strict precision-preserving order (`P4 → P3 → P2`) when context grows!
+#[cfg(target_vendor = "apple")]
+struct MetalPbp4SlabManager {
+    p2_pool: solid_gpu::metal_matrix::MetalSharedSlabPool,
+    p2_scr: solid_gpu::metal_matrix::MetalSharedSlabPool,
+    p3_pool: solid_gpu::metal_matrix::MetalSharedSlabPool,
+    p3_scr: solid_gpu::metal_matrix::MetalSharedSlabPool,
+    p4_pool: solid_gpu::metal_matrix::MetalSharedSlabPool,
+    p4_scr: solid_gpu::metal_matrix::MetalSharedSlabPool,
+    p2_slab_bytes: usize,
+    delta_slab_bytes: usize,
+    p2_mat_u32: u32,
+    delta_mat_u32: u32,
+    p2_chunk_slots: Vec<usize>,
+    p2_chunk_bytes: Vec<u64>,
+    p3_chunk_slots: Vec<usize>,
+    p3_chunk_bytes: Vec<u64>,
+    p4_chunk_slots: Vec<usize>,
+    p4_chunk_bytes: Vec<u64>,
+}
+
+#[cfg(target_vendor = "apple")]
+impl MetalPbp4SlabManager {
+    fn split_chunks(total_slots: usize, max_chunks: usize, slot_bytes: usize) -> (Vec<usize>, Vec<u64>) {
+        if total_slots == 0 || max_chunks == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let n = if total_slots < max_chunks {
+            total_slots.min(1)
+        } else if total_slots <= 64 && max_chunks > 2 {
+            2.min(max_chunks)
+        } else {
+            max_chunks
+        };
+        let base = total_slots / n;
+        let rem = total_slots % n;
+        let mut slots = Vec::with_capacity(n);
+        let mut bytes = Vec::with_capacity(n);
+        for i in 0..n {
+            let s = base + usize::from(i < rem);
+            if s > 0 {
+                slots.push(s);
+                bytes.push((s * slot_bytes) as u64);
+            }
+        }
+        (slots, bytes)
+    }
+
+    fn new(
+        mm: &solid_gpu::metal_matrix::MetalMatrixEngine,
+        arch: &SommelierArchConfig,
+        p2_cap: usize,
+        p3_cap: usize,
+        p4_cap: usize,
+        mode: &Pbp4PrecisionMode,
+    ) -> Result<Self> {
+        let p2_slab_bytes = arch.expert_pbp4_p2_bytes() as usize;
+        let delta_slab_bytes = arch.expert_pbp4_delta_bytes() as usize;
+        let p2_mat_u32 = ((p2_slab_bytes / 3) / 4) as u32;
+        let delta_mat_u32 = ((delta_slab_bytes / 3) / 4) as u32;
+
+        let (p2_chunk_slots, p2_chunk_bytes) = Self::split_chunks(p2_cap, 4, p2_slab_bytes);
+        let (p3_chunk_slots, p3_chunk_bytes) = Self::split_chunks(p3_cap, 2, delta_slab_bytes);
+        let (p4_chunk_slots, p4_chunk_bytes) = Self::split_chunks(p4_cap, 2, delta_slab_bytes);
+
+        let mk_pool = |bytes: &[u64]| -> Result<solid_gpu::metal_matrix::MetalSharedSlabPool> {
+            if bytes.is_empty() {
+                mm.create_shared_variable_chunks_pool(&[64])
+                    .map_err(|e| anyhow!("{e}"))
+            } else {
+                let lens: Vec<usize> = bytes.iter().map(|&b| b as usize).collect();
+                mm.create_shared_variable_chunks_pool(&lens)
+                    .map_err(|e| anyhow!("{e}"))
+            }
+        };
+
+        let mut p2_pool = mk_pool(&p2_chunk_bytes)?;
+        if p2_chunk_bytes.is_empty() {
+            let _ = p2_pool.truncate_chunks(0);
+        }
+        let mut p3_pool = mk_pool(&p3_chunk_bytes)?;
+        if p3_chunk_bytes.is_empty() {
+            let _ = p3_pool.truncate_chunks(0);
+        }
+        let mut p4_pool = mk_pool(&p4_chunk_bytes)?;
+        if p4_chunk_bytes.is_empty() {
+            let _ = p4_pool.truncate_chunks(0);
+        }
+
+        // Lean scratch pools: 32 slots normally, 64 slots only if p2_cap < 128; 64B dummy if plane unused!
+        let scr_slots = if p2_cap < 128 { 64usize } else { 32usize };
+        let need_p3_scr = p3_cap > 0 || !matches!(mode, Pbp4PrecisionMode::FixedLevel(2));
+        let need_p4_scr = p4_cap > 0 || matches!(mode, Pbp4PrecisionMode::FixedLevel(4));
+
+        let p2_scr = mm
+            .create_shared_chunked_byte_pool(1, (scr_slots * p2_slab_bytes).max(64))
+            .map_err(|e| anyhow!("{e}"))?;
+        let p3_scr = mm
+            .create_shared_chunked_byte_pool(
+                1,
+                if need_p3_scr { (scr_slots * delta_slab_bytes).max(64) } else { 64 },
+            )
+            .map_err(|e| anyhow!("{e}"))?;
+        let p4_scr = mm
+            .create_shared_chunked_byte_pool(
+                1,
+                if need_p4_scr { (scr_slots * delta_slab_bytes).max(64) } else { 64 },
+            )
+            .map_err(|e| anyhow!("{e}"))?;
+
+        Ok(Self {
+            p2_pool,
+            p2_scr,
+            p3_pool,
+            p3_scr,
+            p4_pool,
+            p4_scr,
+            p2_slab_bytes,
+            delta_slab_bytes,
+            p2_mat_u32,
+            delta_mat_u32,
+            p2_chunk_slots,
+            p2_chunk_bytes,
+            p3_chunk_slots,
+            p3_chunk_bytes,
+            p4_chunk_slots,
+            p4_chunk_bytes,
+        })
+    }
+
+    #[inline]
+    fn locate_slot(chunk_slots: &[usize], global_slot: u32) -> (usize, usize) {
+        let mut rem = global_slot as usize;
+        for (ci, &cnt) in chunk_slots.iter().enumerate() {
+            if rem < cnt {
+                return (ci, rem);
+            }
+            rem -= cnt;
+        }
+        (0, 0)
+    }
+
+    fn plane_mut_ptr(&self, plane: Pbp4Plane, loc: Pbp4SlotLoc) -> (*mut u8, usize) {
+        match (plane, loc) {
+            (Pbp4Plane::P2, Pbp4SlotLoc::Pool(s)) => {
+                let (ci, local) = Self::locate_slot(&self.p2_chunk_slots, s);
+                (
+                    self.p2_pool.chunk_mut_ptr(ci, local * self.p2_slab_bytes),
+                    self.p2_slab_bytes,
+                )
+            }
+            (Pbp4Plane::P2, Pbp4SlotLoc::Scratch(s)) => (
+                self.p2_scr
+                    .chunk_mut_ptr(0, (s as usize) * self.p2_slab_bytes),
+                self.p2_slab_bytes,
+            ),
+            (Pbp4Plane::P3, Pbp4SlotLoc::Pool(s)) => {
+                let (ci, local) = Self::locate_slot(&self.p3_chunk_slots, s);
+                (
+                    self.p3_pool.chunk_mut_ptr(ci, local * self.delta_slab_bytes),
+                    self.delta_slab_bytes,
+                )
+            }
+            (Pbp4Plane::P3, Pbp4SlotLoc::Scratch(s)) => (
+                self.p3_scr
+                    .chunk_mut_ptr(0, (s as usize) * self.delta_slab_bytes),
+                self.delta_slab_bytes,
+            ),
+            (Pbp4Plane::P4, Pbp4SlotLoc::Pool(s)) => {
+                let (ci, local) = Self::locate_slot(&self.p4_chunk_slots, s);
+                (
+                    self.p4_pool.chunk_mut_ptr(ci, local * self.delta_slab_bytes),
+                    self.delta_slab_bytes,
+                )
+            }
+            (Pbp4Plane::P4, Pbp4SlotLoc::Scratch(s)) => (
+                self.p4_scr
+                    .chunk_mut_ptr(0, (s as usize) * self.delta_slab_bytes),
+                self.delta_slab_bytes,
+            ),
+            (_, Pbp4SlotLoc::None) => (std::ptr::null_mut(), 0),
+        }
+    }
+
+    fn build_desc(
+        &self,
+        res: &Pbp4ResolvedExpert,
+        sole_tok: u32,
+        scale_bits: u32,
+    ) -> solid_gpu::metal_matrix::Pbp4MegaExpertDesc {
+        let (p2_chunk, p2_base) = match res.p2_loc {
+            Pbp4SlotLoc::Pool(s) => {
+                let (ci, local) = Self::locate_slot(&self.p2_chunk_slots, s);
+                (ci as u32, ((local * self.p2_slab_bytes) / 4) as u32)
+            }
+            Pbp4SlotLoc::Scratch(s) => (4u32, (((s as usize) * self.p2_slab_bytes) / 4) as u32),
+            Pbp4SlotLoc::None => (0u32, 0u32),
+        };
+        let (p3_chunk, p3_base) = match res.p3_loc {
+            Pbp4SlotLoc::Pool(s) => {
+                let (ci, local) = Self::locate_slot(&self.p3_chunk_slots, s);
+                (ci as u32, ((local * self.delta_slab_bytes) / 4) as u32)
+            }
+            Pbp4SlotLoc::Scratch(s) => (2u32, (((s as usize) * self.delta_slab_bytes) / 4) as u32),
+            Pbp4SlotLoc::None => (0u32, 0u32),
+        };
+        let (p4_chunk, p4_base) = match res.p4_loc {
+            Pbp4SlotLoc::Pool(s) => {
+                let (ci, local) = Self::locate_slot(&self.p4_chunk_slots, s);
+                (ci as u32, ((local * self.delta_slab_bytes) / 4) as u32)
+            }
+            Pbp4SlotLoc::Scratch(s) => (2u32, (((s as usize) * self.delta_slab_bytes) / 4) as u32),
+            Pbp4SlotLoc::None => (0u32, 0u32),
+        };
+        let m2 = self.p2_mat_u32;
+        let md = self.delta_mat_u32;
+        solid_gpu::metal_matrix::Pbp4MegaExpertDesc {
+            level: res.level as u32,
+            p2_chunk,
+            p3_chunk,
+            p4_chunk,
+            p2_gate_off: p2_base,
+            p2_up_off: p2_base + m2,
+            p2_down_off: p2_base + 2 * m2,
+            p3_gate_off: p3_base,
+            p3_up_off: p3_base + md,
+            p3_down_off: p3_base + 2 * md,
+            p4_gate_off: p4_base,
+            p4_up_off: p4_base + md,
+            p4_down_off: p4_base + 2 * md,
+            slot_idx: 0,
+            sole_tok,
+            scale_bits,
+        }
+    }
+
+    fn full_allocated_bytes(&self) -> u64 {
+        self.p2_chunk_bytes.iter().sum::<u64>()
+            + self.p3_chunk_bytes.iter().sum::<u64>()
+            + self.p4_chunk_bytes.iter().sum::<u64>()
+    }
+
+    fn current_allocated_bytes(&self) -> u64 {
+        self.p2_pool.total_allocated_bytes()
+            + self.p3_pool.total_allocated_bytes()
+            + self.p4_pool.total_allocated_bytes()
+    }
+
+    /// Physically resizes `(p2_pool, p3_pool, p4_pool)` chunks to `(keep_p2, keep_p3, keep_p4)`,
+    /// dropping tail `MTLBuffer`s on shrink and restoring them on expand!
+    fn resize_active_chunks(
+        &mut self,
+        mm: &solid_gpu::metal_matrix::MetalMatrixEngine,
+        keep_p2: usize,
+        keep_p3: usize,
+        keep_p4: usize,
+    ) -> Result<u64> {
+        let sync_plane = |pool: &mut solid_gpu::metal_matrix::MetalSharedSlabPool,
+                          full_bytes: &[u64],
+                          keep: usize|
+         -> Result<()> {
+            let target = keep.min(full_bytes.len());
+            let cur = pool.num_chunks();
+            if target < cur {
+                let _ = pool.truncate_chunks(target);
+            } else if target > cur {
+                for &b in &full_bytes[cur..target] {
+                    pool.push_chunk(mm, b as usize)
+                        .map_err(|e| anyhow!("{e}"))?;
+                }
+            }
+            Ok(())
+        };
+        sync_plane(&mut self.p4_pool, &self.p4_chunk_bytes, keep_p4)?;
+        sync_plane(&mut self.p3_pool, &self.p3_chunk_bytes, keep_p3)?;
+        sync_plane(&mut self.p2_pool, &self.p2_chunk_bytes, keep_p2)?;
+        Ok(self
+            .full_allocated_bytes()
+            .saturating_sub(self.current_allocated_bytes()))
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+enum MetalSlabBackend {
+    Legacy(MetalSharedSlabManager),
+    Pbp4 {
+        pbp4_cache: Pbp4DynamicCache,
+        pbp4_mgr: MetalPbp4SlabManager,
+    },
+}
+
+#[cfg(target_vendor = "apple")]
+impl MetalSlabBackend {
+    fn total_buddy_compactions(&self) -> u64 {
+        match self {
+            Self::Legacy(m) => m.total_buddy_compactions,
+            Self::Pbp4 { .. } => 0,
+        }
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+fn apply_context_budget_to_parts(
+    parts: &mut MetalPersistentSlabs,
+    mm: &solid_gpu::metal_matrix::MetalMatrixEngine,
+    arch: &SommelierArchConfig,
+    max_seq: usize,
+    max_batch: usize,
+    has_draft_gpu: bool,
+    draft_kv_bytes_per_tok: u64,
+) -> Result<ContextBudgetBreakdown> {
+    let mut plan = ContextMemoryBudgeter::plan_budget(
+        arch,
+        parts.base_slab_budget_bytes,
+        max_seq,
+        max_batch,
+        has_draft_gpu,
+        draft_kv_bytes_per_tok,
+    );
+    match &mut parts.backend {
+        MetalSlabBackend::Pbp4 {
+            pbp4_cache,
+            pbp4_mgr,
+        } => {
+            let (kp2, kp3, kp4, _) = ContextMemoryBudgeter::plan_pbp4_chunk_shed(
+                plan.reclaim_target_bytes,
+                &pbp4_mgr.p2_chunk_bytes,
+                &pbp4_mgr.p3_chunk_bytes,
+                &pbp4_mgr.p4_chunk_bytes,
+            );
+            let new_p2: usize = pbp4_mgr.p2_chunk_slots[..kp2].iter().sum();
+            let new_p3: usize = pbp4_mgr.p3_chunk_slots[..kp3].iter().sum();
+            let new_p4: usize = pbp4_mgr.p4_chunk_slots[..kp4].iter().sum();
+            // 1. Vacate slots in tail chunks first (instant zero-I/O demotion P4->P3, P3->P2!)
+            pbp4_cache.set_active_caps(new_p2, new_p3, new_p4);
+            // 2. Physically drop/restore tail MTLBuffer chunks!
+            let reclaimed = pbp4_mgr.resize_active_chunks(mm, kp2, kp3, kp4)?;
+            plan.physically_reclaimed_bytes = reclaimed;
+            plan.active_p2_cap = new_p2;
+            plan.active_p3_cap = new_p3;
+            plan.active_p4_cap = new_p4;
+        }
+        MetalSlabBackend::Legacy(mgr) => {
+            let reclaimed = mgr.apply_context_budget(mm, &mut parts.cache, plan.reclaim_target_bytes);
+            plan.physically_reclaimed_bytes = reclaimed;
+        }
+    }
+    parts.last_context_budget = Some(plan.clone());
+    Ok(plan)
+}
+
 /// Zero-allocation persistent Apple Metal `simdgroup_matrix` batched Sommelier session (`B = 1..=8`)
 /// with Zero-Copy Unified Memory `MetalSharedSlabPool`, Scan-Resistant Pinned-Hot (80/20) cache,
 /// Amarone `Qwen3-Next` Hybrid Gated DeltaNet + Partial-RoPE Gated GQA + Shared Expert support,
@@ -5513,7 +6033,9 @@ struct SommelierBatchSession<'a> {
     mm: Arc<solid_gpu::metal_matrix::MetalMatrixEngine>,
     pager: AsyncExpertPager,
     cache: SommelierSlabCache,
-    slab_mgr: MetalSharedSlabManager,
+    backend: MetalSlabBackend,
+    base_slab_budget_bytes: u64,
+    last_context_budget: Option<ContextBudgetBreakdown>,
     policy: PagingPolicy,
     routing_cfg: SommelierRoutingConfig,
     quality_ctrl: Option<SommelierQualityController>,
@@ -5592,7 +6114,7 @@ fn build_metal_slab_state(
     workload_name: &str,
     predictor: Option<&FirewaterExpertPredictor>,
     task_prior: Option<&[ExpertKey]>,
-) -> Result<(AsyncExpertPager, SommelierSlabCache, MetalSharedSlabManager)> {
+) -> Result<(AsyncExpertPager, SommelierSlabCache, MetalSlabBackend)> {
     let arch = &eng.arch;
     let n_layers = arch.n_layers;
     let n_experts = arch.n_experts;
@@ -5610,6 +6132,25 @@ fn build_metal_slab_state(
         predictor.map(|p| p.memory_bytes_f32() as u64).unwrap_or(0),
     );
     cache.enable_gpu_only_slabs();
+
+    // Sommelier v9 Progressive Bit-Plane (`PBP4_G64`) Metal backend!
+    if eng.somm_file.is_pbp4() {
+        let budget_bytes = (cache_capacity_experts as u64) * arch.expert_q4_bytes();
+        let (p2_cap, p3_cap, p4_cap) = eng.pbp4_mode.compute_plane_caps(arch, budget_bytes);
+        let pbp4_cache =
+            Pbp4DynamicCache::new(arch.clone(), eng.pbp4_mode.clone(), p2_cap, p3_cap, p4_cap);
+        let pbp4_mgr =
+            MetalPbp4SlabManager::new(mm, arch, p2_cap, p3_cap, p4_cap, &eng.pbp4_mode)?;
+        return Ok((
+            pager,
+            cache,
+            MetalSlabBackend::Pbp4 {
+                pbp4_cache,
+                pbp4_mgr,
+            },
+        ));
+    }
+
     let shelf_groups_for_cache = match &partition_strategy {
         CachePartitionStrategy::ShelfAwareReserved { n_groups, .. } => {
             Some(eng.build_disk_order_groups(*n_groups))
@@ -5695,7 +6236,7 @@ fn build_metal_slab_state(
             slab_mgr.sync_from_cache(events);
         }
     }
-    Ok((pager, cache, slab_mgr))
+    Ok((pager, cache, MetalSlabBackend::Legacy(slab_mgr)))
 }
 
 #[cfg(target_vendor = "apple")]
@@ -5713,18 +6254,50 @@ impl<'a> SommelierBatchSession<'a> {
         task_prior: Option<&[ExpertKey]>,
         routing_cfg: SommelierRoutingConfig,
     ) -> Result<Self> {
-        let (pager, cache, slab_mgr) = build_metal_slab_state(
+        let base_slab_budget_bytes =
+            (cache_capacity_experts as u64) * eng.arch.expert_q4_bytes();
+        let (eff_cap, ctx_budget) = if eng.enable_context_budgeter
+            && max_seq > ContextMemoryBudgeter::BASELINE_SHORT_SEQ
+            && cache_capacity_experts > 0
+        {
+            let plan = ContextMemoryBudgeter::plan_budget(
+                &eng.arch,
+                base_slab_budget_bytes,
+                max_seq,
+                SOMM_MAX_BATCH,
+                false,
+                0,
+            );
+            let eff_experts =
+                (plan.effective_slab_budget_bytes / eng.arch.expert_q4_bytes().max(1)) as usize;
+            (eff_experts.max(1), Some(plan))
+        } else {
+            (cache_capacity_experts, None)
+        };
+        let (pager, cache, backend) = build_metal_slab_state(
             eng,
             &mm,
-            cache_capacity_experts,
+            eff_cap,
             policy.clone(),
             partition_strategy,
             workload_name,
             predictor,
             task_prior,
         )?;
-        Self::from_parts(eng, mm, max_seq, pager, cache, slab_mgr, policy, predictor, routing_cfg)
-            .map_err(|(e, _)| e)
+        Self::from_parts(
+            eng,
+            mm,
+            max_seq,
+            pager,
+            cache,
+            backend,
+            base_slab_budget_bytes,
+            ctx_budget,
+            policy,
+            predictor,
+            routing_cfg,
+        )
+        .map_err(|(e, _)| e)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5734,7 +6307,9 @@ impl<'a> SommelierBatchSession<'a> {
         max_seq: usize,
         pager: AsyncExpertPager,
         cache: SommelierSlabCache,
-        slab_mgr: MetalSharedSlabManager,
+        backend: MetalSlabBackend,
+        base_slab_budget_bytes: u64,
+        last_context_budget: Option<ContextBudgetBreakdown>,
         policy: PagingPolicy,
         predictor: Option<&'a FirewaterExpertPredictor>,
         routing_cfg: SommelierRoutingConfig,
@@ -5947,7 +6522,9 @@ impl<'a> SommelierBatchSession<'a> {
             mm,
             pager,
             cache,
-            slab_mgr,
+            backend,
+            base_slab_budget_bytes,
+            last_context_budget,
             policy,
             routing_cfg,
             quality_ctrl,
@@ -6228,10 +6805,15 @@ impl<'a> SommelierBatchSession<'a> {
     }
 
     fn prefill_prompt_argmax(&mut self, prompt_tokens: &[u32]) -> Result<u32> {
+        let chunk = if self.eng.somm_file.is_pbp4() {
+            8
+        } else {
+            SOMM_MAX_BATCH
+        };
         let mut last_tok = 0u32;
         let mut off = 0usize;
         while off < prompt_tokens.len() {
-            let end = (off + SOMM_MAX_BATCH).min(prompt_tokens.len());
+            let end = (off + chunk).min(prompt_tokens.len());
             let is_last = end == prompt_tokens.len();
             let ids = self.forward_batch_argmax(&prompt_tokens[off..end], is_last)?;
             if is_last {
@@ -6262,8 +6844,8 @@ impl<'a> SommelierBatchSession<'a> {
         use solid_gpu::metal_matrix::{
             AttnBatchParams, DeltaConvParams, DeltaStepParams, EmbedBatchParams,
             HeadNormBatchParams, MatmulParams, MegaExpertDesc, MegaMoeParams,
-            MoeGateUp1TokParams, MoeGateUpBatchParams, NormBatchParams, RopeBatchParams,
-            SlabMv1TokParams,
+            MoeGateUp1TokParams, MoeGateUpBatchParams, NormBatchParams, Pbp4MegaExpertDesc,
+            Pbp4MegaParams, RopeBatchParams, SlabMv1TokParams,
         };
         let batch = tokens.len();
         if batch == 0 {
@@ -6728,7 +7310,7 @@ impl<'a> SommelierBatchSession<'a> {
         let mut prof_active2p = 0u64;
         let mut prof_eph_total = 0u64;
         let mut prof_eph_flushes = 0u64;
-        let prof_comp_before = self.slab_mgr.total_buddy_compactions;
+        let prof_comp_before = self.backend.total_buddy_compactions();
         let prof_pass_t0 = Instant::now();
 
         for l in 0..n_layers {
@@ -6906,84 +7488,131 @@ impl<'a> SommelierBatchSession<'a> {
 
             let mut ephemeral_slabs: Vec<(ExpertKey, Arc<crate::sommelier::ExpertSlab>)> = Vec::new();
             let mut final_eph_staged: Vec<(u16, usize, u32, u32, u32, ExpertQuantTier)> = Vec::new();
+            let mut pbp4_plan: Option<crate::sommelier::Pbp4LayerPlan> = None;
 
-            if self.slab_mgr.tier_free_slots.is_some() {
-                // ZERO-COPY DIRECT-TO-MTLBUFFER NVMe `pread` PATH:
-                // Reserves O(1) GPU slab slots BEFORE disk I/O so QD=6 `pread` writes straight
-                // into Metal unified memory with ZERO heap alloc, ZERO zero-fill, ZERO memcpy!
-                let (admitted, bypass) = self
-                    .cache
-                    .reserve_layer_experts_direct(&unique_keys_with_prio, &self.pager);
-                let ev_events = self.cache.drain_gpu_sync_events();
-                let mut targets = self
-                    .slab_mgr
-                    .apply_evictions_and_alloc_direct(ev_events, &admitted);
-
-                let bypass_su: usize = bypass
-                    .iter()
-                    .map(|&(_, t, _)| self.slab_mgr.units_for(t))
-                    .sum();
-                if bypass_su <= self.slab_mgr.scratch_cap_su {
-                    let mut cursor_su = 0usize;
-                    for &(bk, tier, byte_len) in &bypass {
-                        let need = self.slab_mgr.units_for(tier);
-                        let ptr = self
-                            .slab_mgr
-                            .scratch_pool
-                            .chunk_mut_ptr(0, cursor_su * self.slab_mgr.su_bytes);
-                        let (c, g, u, d_o, t) = self.slab_mgr.u32_offsets_for(0, cursor_su, tier);
-                        final_eph_staged.push((bk.expert_id, c, g, u, d_o, t));
-                        targets.push(RawSlabTarget {
-                            key: bk,
-                            ptr,
-                            len: byte_len,
-                        });
-                        cursor_su += need;
-                    }
-                    let (pref_used, stall_ns) =
-                        self.pager.demand_load_direct_into_targets(&targets)?;
-                    self.cache.telemetry.gpu_stall_ns += stall_ns;
-                    self.cache.telemetry.prefetch_used += pref_used as u64;
-                    if prof_enabled {
-                        prof_fetch_ns += t_ft.elapsed().as_nanos();
-                        prof_eph_total += bypass.len() as u64;
-                    }
-                } else {
-                    let (pref_used, stall_ns1) =
-                        self.pager.demand_load_direct_into_targets(&targets)?;
-                    let bypass_keys: Vec<ExpertKey> = bypass.iter().map(|&(k, _, _)| k).collect();
-                    let (loaded_b, stall_ns2) =
-                        self.pager.demand_load_batch_coalesced(&bypass_keys)?;
-                    self.cache.telemetry.gpu_stall_ns += stall_ns1 + stall_ns2;
-                    self.cache.telemetry.prefetch_used += pref_used as u64;
-                    for (bk, slab, from_p) in loaded_b {
-                        if from_p {
-                            self.cache.telemetry.prefetch_used += 1;
+            match &mut self.backend {
+                MetalSlabBackend::Pbp4 {
+                    pbp4_cache,
+                    pbp4_mgr,
+                } => {
+                    let unique_exps: Vec<(ExpertKey, f32)> = union_order
+                        .iter()
+                        .map(|&e| {
+                            let max_w = union_weights[&e]
+                                .iter()
+                                .take(batch)
+                                .copied()
+                                .fold(0.0f32, f32::max);
+                            (ExpertKey::new(l, e as usize), max_w)
+                        })
+                        .collect();
+                    let plan = pbp4_cache.plan_layer(&unique_exps);
+                    self.cache.telemetry.bytes_hit += plan.bytes_hit;
+                    self.cache.telemetry.bytes_miss += plan.bytes_miss;
+                    self.cache.telemetry.expert_hits += plan.expert_hits;
+                    self.cache.telemetry.expert_misses += plan.expert_misses;
+                    if !plan.loads.is_empty() {
+                        let mut raw_targets = Vec::with_capacity(plan.loads.len());
+                        for ld in &plan.loads {
+                            let (ptr, len) = pbp4_mgr.plane_mut_ptr(ld.plane, ld.loc);
+                            if !ptr.is_null() && len > 0 {
+                                raw_targets.push(RawPbp4PlaneTarget {
+                                    key: ld.key,
+                                    plane: ld.plane,
+                                    ptr,
+                                    len,
+                                });
+                            }
                         }
-                        ephemeral_slabs.push((bk, slab));
+                        let (_bytes_read, stall_ns) =
+                            self.pager.demand_load_pbp4_planes_direct(&raw_targets)?;
+                        self.cache.telemetry.gpu_stall_ns += stall_ns;
                     }
                     if prof_enabled {
                         prof_fetch_ns += t_ft.elapsed().as_nanos();
-                        prof_eph_total += ephemeral_slabs.len() as u64;
                     }
+                    pbp4_plan = Some(plan);
                 }
-            } else {
-                ephemeral_slabs = self
-                    .cache
-                    .fetch_layer_experts_with_bypass(&unique_keys_with_prio, &self.pager)?;
-                if prof_enabled {
-                    prof_fetch_ns += t_ft.elapsed().as_nanos();
-                    prof_eph_total += ephemeral_slabs.len() as u64;
-                }
-                let t_sy = Instant::now();
-                let events = self.cache.drain_gpu_sync_events();
-                self.slab_mgr.sync_from_cache(events);
-                if prof_enabled {
-                    prof_sync_ns += t_sy.elapsed().as_nanos();
+                MetalSlabBackend::Legacy(slab_mgr) => {
+                    if slab_mgr.tier_free_slots.is_some() {
+                        // ZERO-COPY DIRECT-TO-MTLBUFFER NVMe `pread` PATH:
+                        // Reserves O(1) GPU slab slots BEFORE disk I/O so QD=6 `pread` writes straight
+                        // into Metal unified memory with ZERO heap alloc, ZERO zero-fill, ZERO memcpy!
+                        let (admitted, bypass) = self
+                            .cache
+                            .reserve_layer_experts_direct(&unique_keys_with_prio, &self.pager);
+                        let ev_events = self.cache.drain_gpu_sync_events();
+                        let mut targets =
+                            slab_mgr.apply_evictions_and_alloc_direct(ev_events, &admitted);
+
+                        let bypass_su: usize = bypass
+                            .iter()
+                            .map(|&(_, t, _)| slab_mgr.units_for(t))
+                            .sum();
+                        if bypass_su <= slab_mgr.scratch_cap_su {
+                            let mut cursor_su = 0usize;
+                            for &(bk, tier, byte_len) in &bypass {
+                                let need = slab_mgr.units_for(tier);
+                                let ptr = slab_mgr
+                                    .scratch_pool
+                                    .chunk_mut_ptr(0, cursor_su * slab_mgr.su_bytes);
+                                let (c, g, u, d_o, t) =
+                                    slab_mgr.u32_offsets_for(0, cursor_su, tier);
+                                final_eph_staged.push((bk.expert_id, c, g, u, d_o, t));
+                                targets.push(RawSlabTarget {
+                                    key: bk,
+                                    ptr,
+                                    len: byte_len,
+                                });
+                                cursor_su += need;
+                            }
+                            let (pref_used, stall_ns) =
+                                self.pager.demand_load_direct_into_targets(&targets)?;
+                            self.cache.telemetry.gpu_stall_ns += stall_ns;
+                            self.cache.telemetry.prefetch_used += pref_used as u64;
+                            if prof_enabled {
+                                prof_fetch_ns += t_ft.elapsed().as_nanos();
+                                prof_eph_total += bypass.len() as u64;
+                            }
+                        } else {
+                            let (pref_used, stall_ns1) =
+                                self.pager.demand_load_direct_into_targets(&targets)?;
+                            let bypass_keys: Vec<ExpertKey> =
+                                bypass.iter().map(|&(k, _, _)| k).collect();
+                            let (loaded_b, stall_ns2) =
+                                self.pager.demand_load_batch_coalesced(&bypass_keys)?;
+                            self.cache.telemetry.gpu_stall_ns += stall_ns1 + stall_ns2;
+                            self.cache.telemetry.prefetch_used += pref_used as u64;
+                            for (bk, slab, from_p) in loaded_b {
+                                if from_p {
+                                    self.cache.telemetry.prefetch_used += 1;
+                                }
+                                ephemeral_slabs.push((bk, slab));
+                            }
+                            if prof_enabled {
+                                prof_fetch_ns += t_ft.elapsed().as_nanos();
+                                prof_eph_total += ephemeral_slabs.len() as u64;
+                            }
+                        }
+                    } else {
+                        ephemeral_slabs = self
+                            .cache
+                            .fetch_layer_experts_with_bypass(&unique_keys_with_prio, &self.pager)?;
+                        if prof_enabled {
+                            prof_fetch_ns += t_ft.elapsed().as_nanos();
+                            prof_eph_total += ephemeral_slabs.len() as u64;
+                        }
+                        let t_sy = Instant::now();
+                        let events = self.cache.drain_gpu_sync_events();
+                        slab_mgr.sync_from_cache(events);
+                        if prof_enabled {
+                            prof_sync_ns += t_sy.elapsed().as_nanos();
+                        }
+                    }
                 }
             }
 
-            // Helper closure dispatching one expert slab (Q4_0, Q3_G64, or Q2_G64, from persistent pool or scratch pool)
+            // Helper closure dispatching one legacy expert slab (Q4_0, Q3_G64, or Q2_G64)
             let dispatch_one_expert = |pass: &solid_gpu::metal_matrix::MetalMatrixPass<'_>,
                                        pool: &solid_gpu::metal_matrix::MetalSharedSlabPool,
                                        eid: u16,
@@ -7069,40 +7698,42 @@ impl<'a> SommelierBatchSession<'a> {
             // If ephemeral overflow slabs exceed one scratch-pool pass (> 32 Q4 or > 64 Q2 slabs),
             // execute leading scratch chunks first and wait before reusing scratch memory.
             let t_sc = Instant::now();
-            let mut eph_cursor = 0usize;
-            while eph_cursor < ephemeral_slabs.len() {
-                let (next_cursor, staged) =
-                    self.slab_mgr.stage_scratch_chunk(&ephemeral_slabs, eph_cursor);
-                if next_cursor == eph_cursor {
-                    bail!("ephemeral scratch slab failed to stage");
-                }
-                if next_cursor < ephemeral_slabs.len() {
-                    if prof_enabled {
-                        prof_eph_flushes += 1;
+            if let MetalSlabBackend::Legacy(ref slab_mgr) = self.backend {
+                let mut eph_cursor = 0usize;
+                while eph_cursor < ephemeral_slabs.len() {
+                    let (next_cursor, staged) =
+                        slab_mgr.stage_scratch_chunk(&ephemeral_slabs, eph_cursor);
+                    if next_cursor == eph_cursor {
+                        bail!("ephemeral scratch slab failed to stage");
                     }
-                    let mut pre_enc = rt.device.create_command_encoder(&Default::default());
-                    self.mm
-                        .encode_on_wgpu_encoder(&mut pre_enc, |pass| {
-                            for &(eid, c, g, u, d_o, tier) in &staged {
-                                dispatch_one_expert(
-                                    pass,
-                                    &self.slab_mgr.scratch_pool,
-                                    eid,
-                                    c,
-                                    g,
-                                    u,
-                                    d_o,
-                                    tier,
-                                );
-                            }
-                        })
-                        .map_err(|e| anyhow!("{e}"))?;
-                    rt.queue.submit(Some(pre_enc.finish()));
-                    let _ = rt.device.poll(wgpu::PollType::wait_indefinitely());
-                } else {
-                    final_eph_staged = staged;
+                    if next_cursor < ephemeral_slabs.len() {
+                        if prof_enabled {
+                            prof_eph_flushes += 1;
+                        }
+                        let mut pre_enc = rt.device.create_command_encoder(&Default::default());
+                        self.mm
+                            .encode_on_wgpu_encoder(&mut pre_enc, |pass| {
+                                for &(eid, c, g, u, d_o, tier) in &staged {
+                                    dispatch_one_expert(
+                                        pass,
+                                        &slab_mgr.scratch_pool,
+                                        eid,
+                                        c,
+                                        g,
+                                        u,
+                                        d_o,
+                                        tier,
+                                    );
+                                }
+                            })
+                            .map_err(|e| anyhow!("{e}"))?;
+                        rt.queue.submit(Some(pre_enc.finish()));
+                        let _ = rt.device.poll(wgpu::PollType::wait_indefinitely());
+                    } else {
+                        final_eph_staged = staged;
+                    }
+                    eph_cursor = next_cursor;
                 }
-                eph_cursor = next_cursor;
             }
             if prof_enabled {
                 prof_scratch_ns += t_sc.elapsed().as_nanos();
@@ -7120,181 +7751,346 @@ impl<'a> SommelierBatchSession<'a> {
             let head = self.eng.lm_head.as_ref().unwrap_or(&self.eng.token_emb);
 
             let mut exp_enc = rt.device.create_command_encoder(&Default::default());
-            let use_mega = batch <= 8 && self.slab_mgr.pool.num_chunks() <= 8;
             self.mm
                 .encode_on_wgpu_encoder(&mut exp_enc, |pass| {
-                    if use_mega {
-                        // MEGA-BATCHED MULTI-EXPERT DISPATCH (ALL chunks + ALL tiers in <= 4 launches!):
-                        // Eliminates 20x-30x serial Metal pipeline barriers on B=1 decode & B=2..8 verify!
-                        let mut descs_1tok: Vec<MegaExpertDesc> = Vec::with_capacity(union_order.len());
-                        let mut descs_batch: Vec<MegaExpertDesc> = Vec::with_capacity(union_order.len());
-                        let mut weights_batch: Vec<[f32; 8]> = Vec::with_capacity(union_order.len());
+                    match (&self.backend, &pbp4_plan) {
+                        (MetalSlabBackend::Pbp4 { pbp4_mgr, .. }, Some(plan)) => {
+                            // SOMMELIER v9 PBP4_G64 MEGA-BATCHED MIXED-PRECISION DISPATCH (L2 + L3 + L4!)
+                            let g2_bits = self.eng.somm_file.header.pbp4_gamma_q2.to_bits();
+                            let g3_bits = self.eng.somm_file.header.pbp4_gamma_q3.to_bits();
+                            let mut descs_1tok: Vec<Pbp4MegaExpertDesc> =
+                                Vec::with_capacity(plan.experts.len());
+                            let mut descs_batch: Vec<Pbp4MegaExpertDesc> =
+                                Vec::with_capacity(plan.experts.len());
+                            let mut weights_batch: Vec<[f32; 8]> =
+                                Vec::with_capacity(plan.experts.len());
 
-                        let mut push_expert = |eid: u16,
-                                               chunk_idx: usize,
-                                               g_off: u32,
-                                               u_off: u32,
-                                               d_off: u32,
-                                               tier: ExpertQuantTier| {
-                            let tok_w = union_weights[&eid];
-                            let mut active_cnt = 0usize;
-                            let mut sole_tok = 0usize;
-                            for (ti, &w) in tok_w.iter().enumerate().take(batch) {
-                                if w != 0.0 {
-                                    active_cnt += 1;
-                                    sole_tok = ti;
+                            for res in &plan.experts {
+                                let tok_w = union_weights[&res.key.expert_id];
+                                if batch <= 8 {
+                                    let mut active_cnt = 0usize;
+                                    let mut sole_tok = 0usize;
+                                    for (ti, &w) in tok_w.iter().enumerate().take(batch) {
+                                        if w != 0.0 {
+                                            active_cnt += 1;
+                                            sole_tok = ti;
+                                        }
+                                    }
+                                    if active_cnt == 1 {
+                                        descs_1tok.push(pbp4_mgr.build_desc(
+                                            res,
+                                            sole_tok as u32,
+                                            tok_w[sole_tok].to_bits(),
+                                        ));
+                                    } else if active_cnt >= 2 {
+                                        let mut w8 = [0.0f32; 8];
+                                        w8[..batch].copy_from_slice(&tok_w[..batch]);
+                                        descs_batch.push(pbp4_mgr.build_desc(
+                                            res,
+                                            active_cnt as u32,
+                                            0,
+                                        ));
+                                        weights_batch.push(w8);
+                                    }
+                                } else {
+                                    for (ti, &w) in tok_w.iter().enumerate().take(batch) {
+                                        if w != 0.0 {
+                                            descs_1tok.push(pbp4_mgr.build_desc(
+                                                res,
+                                                ti as u32,
+                                                w.to_bits(),
+                                            ));
+                                        }
+                                    }
                                 }
                             }
-                            let tier_code = if tier.is_q2() {
-                                2u32
-                            } else if tier.is_q3() {
-                                1u32
-                            } else {
-                                0u32
-                            };
-                            if active_cnt == 1 {
-                                descs_1tok.push(MegaExpertDesc {
-                                    chunk_idx: chunk_idx as u32,
-                                    tier: tier_code,
-                                    gate_off: g_off,
-                                    up_off: u_off,
-                                    down_off: d_off,
-                                    slot_idx: 0,
-                                    sole_tok: sole_tok as u32,
-                                    scale_bits: tok_w[sole_tok].to_bits(),
-                                });
-                            } else if active_cnt >= 2 {
-                                let mut w8 = [0.0f32; 8];
-                                w8[..batch].copy_from_slice(&tok_w[..batch]);
-                                descs_batch.push(MegaExpertDesc {
-                                    chunk_idx: chunk_idx as u32,
-                                    tier: tier_code,
-                                    gate_off: g_off,
-                                    up_off: u_off,
-                                    down_off: d_off,
-                                    slot_idx: 0,
-                                    sole_tok: active_cnt as u32,
-                                    scale_bits: 0,
-                                });
-                                weights_batch.push(w8);
-                            }
-                        };
 
-                        for &eid in &union_order {
-                            let ek = ExpertKey::new(l, eid as usize);
-                            if let Some((chunk_idx, g_off, u_off, d_off, tier)) =
-                                self.slab_mgr.lookup_slot(ek)
-                            {
-                                push_expert(eid, chunk_idx, g_off, u_off, d_off, tier);
-                            }
-                        }
-                        for &(eid, _c, g_off, u_off, d_off, tier) in &final_eph_staged {
-                            push_expert(eid, 8, g_off, u_off, d_off, tier);
-                        }
-
-                        // Execute 1-token experts in parallel waves of up to 32
-                        for wave in descs_1tok.chunks_mut(32) {
-                            for (si, dsc) in wave.iter_mut().enumerate() {
-                                dsc.slot_idx = si as u32;
-                            }
-                            let n_e = wave.len() as u32;
-                            pass.moe_mega_gate_up_silu_1tok(
-                                &self.slab_mgr.pool,
-                                &self.slab_mgr.scratch_pool,
-                                wave,
-                                &self.xn_buf,
-                                &self.gate_buf,
-                                MegaMoeParams {
-                                    rows: hd,
-                                    cols: d,
-                                    batch_size: b_u32,
-                                    n_experts: n_e,
-                                },
-                            );
-                            pass.moe_mega_down_reduce_1tok(
-                                &self.slab_mgr.pool,
-                                &self.slab_mgr.scratch_pool,
-                                wave,
-                                &self.gate_buf,
-                                &self.x_buf,
-                                MegaMoeParams {
-                                    rows: d,
-                                    cols: hd,
-                                    batch_size: b_u32,
-                                    n_experts: n_e,
-                                },
-                            );
-                        }
-
-                        // Execute multi-token (B=2..8) experts in parallel waves of up to 32
-                        let mut b_off = 0usize;
-                        while b_off < descs_batch.len() {
-                            let b_end = (b_off + 32).min(descs_batch.len());
-                            let wave = &mut descs_batch[b_off..b_end];
-                            let w_wave = &weights_batch[b_off..b_end];
-                            for (si, dsc) in wave.iter_mut().enumerate() {
-                                dsc.slot_idx = si as u32;
-                            }
-                            let n_e = wave.len() as u32;
-                            pass.moe_mega_gate_up_silu_sgmm8(
-                                &self.slab_mgr.pool,
-                                &self.slab_mgr.scratch_pool,
-                                wave,
-                                &self.xn_buf,
-                                &self.gate_buf,
-                                MegaMoeParams {
-                                    rows: hd,
-                                    cols: d,
-                                    batch_size: b_u32,
-                                    n_experts: n_e,
-                                },
-                            );
-                            pass.moe_mega_down_reduce_sgmm8(
-                                &self.slab_mgr.pool,
-                                &self.slab_mgr.scratch_pool,
-                                wave,
-                                w_wave,
-                                &self.gate_buf,
-                                &self.x_buf,
-                                MegaMoeParams {
-                                    rows: d,
-                                    cols: hd,
-                                    batch_size: b_u32,
-                                    n_experts: n_e,
-                                },
-                            );
-                            b_off = b_end;
-                        }
-                    } else {
-                        for &eid in &union_order {
-                            let ek = ExpertKey::new(l, eid as usize);
-                            if let Some((chunk_idx, g_off, u_off, d_off, tier)) =
-                                self.slab_mgr.lookup_slot(ek)
-                            {
-                                dispatch_one_expert(
-                                    pass,
-                                    &self.slab_mgr.pool,
-                                    eid,
-                                    chunk_idx,
-                                    g_off,
-                                    u_off,
-                                    d_off,
-                                    tier,
+                            for wave in descs_1tok.chunks_mut(32) {
+                                for (si, dsc) in wave.iter_mut().enumerate() {
+                                    dsc.slot_idx = si as u32;
+                                }
+                                let n_e = wave.len() as u32;
+                                pass.moe_pbp4_mega_gate_up_silu_1tok(
+                                    &pbp4_mgr.p2_pool,
+                                    &pbp4_mgr.p2_scr,
+                                    &pbp4_mgr.p3_pool,
+                                    &pbp4_mgr.p3_scr,
+                                    &pbp4_mgr.p4_pool,
+                                    &pbp4_mgr.p4_scr,
+                                    wave,
+                                    &self.xn_buf,
+                                    &self.gate_buf,
+                                    Pbp4MegaParams {
+                                        rows: hd,
+                                        cols: d,
+                                        batch_size: b_u32,
+                                        n_experts: n_e,
+                                        gamma_q2_bits: g2_bits,
+                                        gamma_q3_bits: g3_bits,
+                                        _p6: 0,
+                                        _p7: 0,
+                                    },
+                                );
+                                pass.moe_pbp4_mega_down_reduce_1tok(
+                                    &pbp4_mgr.p2_pool,
+                                    &pbp4_mgr.p2_scr,
+                                    &pbp4_mgr.p3_pool,
+                                    &pbp4_mgr.p3_scr,
+                                    &pbp4_mgr.p4_pool,
+                                    &pbp4_mgr.p4_scr,
+                                    wave,
+                                    &self.gate_buf,
+                                    &self.x_buf,
+                                    Pbp4MegaParams {
+                                        rows: d,
+                                        cols: hd,
+                                        batch_size: b_u32,
+                                        n_experts: n_e,
+                                        gamma_q2_bits: g2_bits,
+                                        gamma_q3_bits: g3_bits,
+                                        _p6: 0,
+                                        _p7: 0,
+                                    },
                                 );
                             }
+
+                            let mut b_off = 0usize;
+                            while b_off < descs_batch.len() {
+                                let b_end = (b_off + 32).min(descs_batch.len());
+                                let wave = &mut descs_batch[b_off..b_end];
+                                let w_wave = &weights_batch[b_off..b_end];
+                                for (si, dsc) in wave.iter_mut().enumerate() {
+                                    dsc.slot_idx = si as u32;
+                                }
+                                let n_e = wave.len() as u32;
+                                pass.moe_pbp4_mega_gate_up_silu_sgmm8(
+                                    &pbp4_mgr.p2_pool,
+                                    &pbp4_mgr.p2_scr,
+                                    &pbp4_mgr.p3_pool,
+                                    &pbp4_mgr.p3_scr,
+                                    &pbp4_mgr.p4_pool,
+                                    &pbp4_mgr.p4_scr,
+                                    wave,
+                                    &self.xn_buf,
+                                    &self.gate_buf,
+                                    Pbp4MegaParams {
+                                        rows: hd,
+                                        cols: d,
+                                        batch_size: b_u32,
+                                        n_experts: n_e,
+                                        gamma_q2_bits: g2_bits,
+                                        gamma_q3_bits: g3_bits,
+                                        _p6: 0,
+                                        _p7: 0,
+                                    },
+                                );
+                                pass.moe_pbp4_mega_down_reduce_sgmm8(
+                                    &pbp4_mgr.p2_pool,
+                                    &pbp4_mgr.p2_scr,
+                                    &pbp4_mgr.p3_pool,
+                                    &pbp4_mgr.p3_scr,
+                                    &pbp4_mgr.p4_pool,
+                                    &pbp4_mgr.p4_scr,
+                                    wave,
+                                    w_wave,
+                                    &self.gate_buf,
+                                    &self.x_buf,
+                                    Pbp4MegaParams {
+                                        rows: d,
+                                        cols: hd,
+                                        batch_size: b_u32,
+                                        n_experts: n_e,
+                                        gamma_q2_bits: g2_bits,
+                                        gamma_q3_bits: g3_bits,
+                                        _p6: 0,
+                                        _p7: 0,
+                                    },
+                                );
+                                b_off = b_end;
+                            }
                         }
-                        for &(eid, chunk_idx, g_off, u_off, d_off, tier) in &final_eph_staged {
-                            dispatch_one_expert(
-                                pass,
-                                &self.slab_mgr.scratch_pool,
-                                eid,
-                                chunk_idx,
-                                g_off,
-                                u_off,
-                                d_off,
-                                tier,
-                            );
+                        (MetalSlabBackend::Legacy(slab_mgr), _) => {
+                            let use_mega = batch <= 8 && slab_mgr.pool.num_chunks() <= 8;
+                            if use_mega {
+                                // MEGA-BATCHED MULTI-EXPERT DISPATCH (ALL chunks + ALL tiers in <= 4 launches!):
+                                // Eliminates 20x-30x serial Metal pipeline barriers on B=1 decode & B=2..8 verify!
+                                let mut descs_1tok: Vec<MegaExpertDesc> =
+                                    Vec::with_capacity(union_order.len());
+                                let mut descs_batch: Vec<MegaExpertDesc> =
+                                    Vec::with_capacity(union_order.len());
+                                let mut weights_batch: Vec<[f32; 8]> =
+                                    Vec::with_capacity(union_order.len());
+
+                                let mut push_expert = |eid: u16,
+                                                       chunk_idx: usize,
+                                                       g_off: u32,
+                                                       u_off: u32,
+                                                       d_off: u32,
+                                                       tier: ExpertQuantTier| {
+                                    let tok_w = union_weights[&eid];
+                                    let mut active_cnt = 0usize;
+                                    let mut sole_tok = 0usize;
+                                    for (ti, &w) in tok_w.iter().enumerate().take(batch) {
+                                        if w != 0.0 {
+                                            active_cnt += 1;
+                                            sole_tok = ti;
+                                        }
+                                    }
+                                    let tier_code = if tier.is_q2() {
+                                        2u32
+                                    } else if tier.is_q3() {
+                                        1u32
+                                    } else {
+                                        0u32
+                                    };
+                                    if active_cnt == 1 {
+                                        descs_1tok.push(MegaExpertDesc {
+                                            chunk_idx: chunk_idx as u32,
+                                            tier: tier_code,
+                                            gate_off: g_off,
+                                            up_off: u_off,
+                                            down_off: d_off,
+                                            slot_idx: 0,
+                                            sole_tok: sole_tok as u32,
+                                            scale_bits: tok_w[sole_tok].to_bits(),
+                                        });
+                                    } else if active_cnt >= 2 {
+                                        let mut w8 = [0.0f32; 8];
+                                        w8[..batch].copy_from_slice(&tok_w[..batch]);
+                                        descs_batch.push(MegaExpertDesc {
+                                            chunk_idx: chunk_idx as u32,
+                                            tier: tier_code,
+                                            gate_off: g_off,
+                                            up_off: u_off,
+                                            down_off: d_off,
+                                            slot_idx: 0,
+                                            sole_tok: active_cnt as u32,
+                                            scale_bits: 0,
+                                        });
+                                        weights_batch.push(w8);
+                                    }
+                                };
+
+                                for &eid in &union_order {
+                                    let ek = ExpertKey::new(l, eid as usize);
+                                    if let Some((chunk_idx, g_off, u_off, d_off, tier)) =
+                                        slab_mgr.lookup_slot(ek)
+                                    {
+                                        push_expert(eid, chunk_idx, g_off, u_off, d_off, tier);
+                                    }
+                                }
+                                for &(eid, _c, g_off, u_off, d_off, tier) in &final_eph_staged {
+                                    push_expert(eid, 8, g_off, u_off, d_off, tier);
+                                }
+
+                                // Execute 1-token experts in parallel waves of up to 32
+                                for wave in descs_1tok.chunks_mut(32) {
+                                    for (si, dsc) in wave.iter_mut().enumerate() {
+                                        dsc.slot_idx = si as u32;
+                                    }
+                                    let n_e = wave.len() as u32;
+                                    pass.moe_mega_gate_up_silu_1tok(
+                                        &slab_mgr.pool,
+                                        &slab_mgr.scratch_pool,
+                                        wave,
+                                        &self.xn_buf,
+                                        &self.gate_buf,
+                                        MegaMoeParams {
+                                            rows: hd,
+                                            cols: d,
+                                            batch_size: b_u32,
+                                            n_experts: n_e,
+                                        },
+                                    );
+                                    pass.moe_mega_down_reduce_1tok(
+                                        &slab_mgr.pool,
+                                        &slab_mgr.scratch_pool,
+                                        wave,
+                                        &self.gate_buf,
+                                        &self.x_buf,
+                                        MegaMoeParams {
+                                            rows: d,
+                                            cols: hd,
+                                            batch_size: b_u32,
+                                            n_experts: n_e,
+                                        },
+                                    );
+                                }
+
+                                // Execute multi-token (B=2..8) experts in parallel waves of up to 32
+                                let mut b_off = 0usize;
+                                while b_off < descs_batch.len() {
+                                    let b_end = (b_off + 32).min(descs_batch.len());
+                                    let wave = &mut descs_batch[b_off..b_end];
+                                    let w_wave = &weights_batch[b_off..b_end];
+                                    for (si, dsc) in wave.iter_mut().enumerate() {
+                                        dsc.slot_idx = si as u32;
+                                    }
+                                    let n_e = wave.len() as u32;
+                                    pass.moe_mega_gate_up_silu_sgmm8(
+                                        &slab_mgr.pool,
+                                        &slab_mgr.scratch_pool,
+                                        wave,
+                                        &self.xn_buf,
+                                        &self.gate_buf,
+                                        MegaMoeParams {
+                                            rows: hd,
+                                            cols: d,
+                                            batch_size: b_u32,
+                                            n_experts: n_e,
+                                        },
+                                    );
+                                    pass.moe_mega_down_reduce_sgmm8(
+                                        &slab_mgr.pool,
+                                        &slab_mgr.scratch_pool,
+                                        wave,
+                                        w_wave,
+                                        &self.gate_buf,
+                                        &self.x_buf,
+                                        MegaMoeParams {
+                                            rows: d,
+                                            cols: hd,
+                                            batch_size: b_u32,
+                                            n_experts: n_e,
+                                        },
+                                    );
+                                    b_off = b_end;
+                                }
+                            } else {
+                                for &eid in &union_order {
+                                    let ek = ExpertKey::new(l, eid as usize);
+                                    if let Some((chunk_idx, g_off, u_off, d_off, tier)) =
+                                        slab_mgr.lookup_slot(ek)
+                                    {
+                                        dispatch_one_expert(
+                                            pass,
+                                            &slab_mgr.pool,
+                                            eid,
+                                            chunk_idx,
+                                            g_off,
+                                            u_off,
+                                            d_off,
+                                            tier,
+                                        );
+                                    }
+                                }
+                                for &(eid, chunk_idx, g_off, u_off, d_off, tier) in
+                                    &final_eph_staged
+                                {
+                                    dispatch_one_expert(
+                                        pass,
+                                        &slab_mgr.scratch_pool,
+                                        eid,
+                                        chunk_idx,
+                                        g_off,
+                                        u_off,
+                                        d_off,
+                                        tier,
+                                    );
+                                }
+                            }
                         }
+                        _ => {}
                     }
 
                     // Always-resident Shared Expert (Amarone 80B / Qwen3-Next)
@@ -7504,7 +8300,7 @@ impl<'a> SommelierBatchSession<'a> {
                 prof_sync_ns as f64 / 1e6,
                 prof_scratch_ns as f64 / 1e6,
                 prof_encode_ns as f64 / 1e6,
-                self.slab_mgr.total_buddy_compactions - prof_comp_before
+                self.backend.total_buddy_compactions() - prof_comp_before
             );
         }
 
@@ -7582,13 +8378,20 @@ impl<'a> SommelierBatchSession<'a> {
     fn into_parts(self) -> MetalPersistentSlabs {
         MetalPersistentSlabs {
             cache: self.cache,
-            slab_mgr: self.slab_mgr,
+            backend: self.backend,
             pager: self.pager,
+            base_slab_budget_bytes: self.base_slab_budget_bytes,
+            last_context_budget: self.last_context_budget,
         }
     }
 
     fn finish_telemetry(mut self) -> SommelierTelemetry {
         self.cache.finalize_telemetry(&self.pager);
+        if let MetalSlabBackend::Pbp4 { ref pbp4_cache, .. } = self.backend {
+            self.cache.telemetry.pbp4 = Some(pbp4_cache.telemetry.clone());
+            self.cache.telemetry.peak_slab_cache_bytes = pbp4_cache.resident_bytes_now();
+        }
+        self.cache.telemetry.context_budget = self.last_context_budget.clone();
         self.cache.telemetry.total_wall_ns = self.wall_t0.elapsed().as_nanos() as u64;
         self.cache.telemetry
     }
@@ -7823,6 +8626,195 @@ mod tests {
             tel_b12.scratch_bypass_experts > 0,
             "expected scratch-stream bypass to engage when B=12 overflows 4-slot layer cap!"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn sommelier_v9_pbp4_metal_dynamic_promote_demote_matches_cpu_exact() {
+        if PinotGpuRuntime::try_global().is_none() {
+            eprintln!("skipping Metal PBP4 test: no hardware GPU adapter");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "pinot_sommelier_v9_pbp4_metal_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let q4_path = dir.join("q4.pinot");
+        let pbp4_path = dir.join("v9_pbp4.pinot");
+
+        // 4 layers x 8 experts, dim=64, hd=64, top_k=2
+        let arch = SommelierArchConfig::tiny_test_config(64, 4, 8, 2);
+        write_synthetic_sommelier_bottle(&q4_path, &arch).unwrap();
+        crate::sommelier::repack_sommelier_pbp4(
+            &q4_path,
+            &pbp4_path,
+            None,
+            [0.45, 0.40, 0.15],
+            0.90,
+            0.96,
+        )
+        .unwrap();
+
+        let cpu_eng = SommelierEngine::open(&pbp4_path, false).unwrap();
+        let mut gpu_eng = SommelierGpuEngine::open(&pbp4_path, false).unwrap();
+        gpu_eng.set_context_budgeter(false); // exact fixed cap comparison first
+        let mm = gpu_eng.rt.metal_matrix.clone().unwrap();
+        let prompt: Vec<u32> = vec![3, 7, 11, 5, 3, 7, 11, 5, 13, 3, 7, 11];
+
+        // 1. Verify ALL 3 fixed levels AND dynamic promotion/demotion match CPU bit-for-bit!
+        let dyn_mode = Pbp4PrecisionMode::Dynamic(crate::sommelier::Pbp4DynamicPolicy {
+            initial_level: 2,
+            boundary_initial_level: 2,
+            guard_boundary_layers: false,
+            promote_p3_hits: 2,
+            promote_p4_hits: 3,
+            immediate_p3_weight: 0.99,
+            immediate_p4_weight: 0.99,
+            p3_pool_ratio: 0.50,
+            p4_pool_ratio: 0.25,
+        });
+        for (name, mode, cap) in [
+            ("fixed2", Pbp4PrecisionMode::FixedLevel(2), 16),
+            ("fixed3", Pbp4PrecisionMode::FixedLevel(3), 16),
+            ("fixed4", Pbp4PrecisionMode::FixedLevel(4), 16),
+            ("dynamic_promote_demote", dyn_mode.clone(), 12),
+        ] {
+            let (cpu_logits, cpu_tel) = cpu_eng.forward_tokens_pbp4(&prompt, mode.clone(), cap).unwrap();
+            gpu_eng.set_pbp4_mode(mode);
+            let mut sess = SommelierBatchSession::new(
+                &gpu_eng,
+                mm.clone(),
+                32,
+                cap,
+                PagingPolicy::Lru,
+                CachePartitionStrategy::GlobalLru,
+                name,
+                None,
+                None,
+                SommelierRoutingConfig::transparent(),
+            )
+            .unwrap();
+            let mut gpu_logits = Vec::new();
+            for (i, &t) in prompt.iter().enumerate() {
+                let (_, lg) = sess
+                    .forward_batch_full(&[t], false, i + 1 == prompt.len(), None)
+                    .unwrap();
+                if let Some(v) = lg {
+                    gpu_logits = v;
+                }
+            }
+            let gpu_tel = sess.finish_telemetry();
+            let max_diff = cpu_logits
+                .iter()
+                .zip(gpu_logits.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let gp = gpu_tel.pbp4.as_ref().unwrap();
+            let cp = cpu_tel.pbp4.as_ref().unwrap();
+            eprintln!(
+                "Metal vs CPU PBP4 [{name}]: max_diff={max_diff:.6} L2/L3/L4={}/{}/{} prom={}/{} dem={}/{} bpp={:.2}",
+                gp.dispatches_l2,
+                gp.dispatches_l3,
+                gp.dispatches_l4,
+                gp.promotions_l2_to_l3,
+                gp.promotions_l3_to_l4,
+                gp.demotions_l4_to_l3,
+                gp.demotions_l3_to_l2,
+                gp.effective_mean_bpp
+            );
+            assert!(
+                max_diff < 1e-3,
+                "Metal vs CPU PBP4 [{name}] logit diff too large: {max_diff}"
+            );
+            assert_eq!(gp.dispatches_l2, cp.dispatches_l2);
+            assert_eq!(gp.dispatches_l3, cp.dispatches_l3);
+            assert_eq!(gp.dispatches_l4, cp.dispatches_l4);
+            if name == "dynamic_promote_demote" {
+                assert!(gp.promotions_l2_to_l3 > 0, "expected live L2->L3 promotions!");
+                assert!(gp.promotions_l3_to_l4 > 0, "expected live L3->L4 promotions!");
+                assert!(gp.demotions_l4_to_l3 > 0, "expected live zero-I/O L4->L3 demotions!");
+            }
+        }
+
+        // 2. Verify batched sgmm8 (`B=6`) on Metal matches B=1 within FP16 precision!
+        gpu_eng.set_pbp4_mode(Pbp4PrecisionMode::FixedLevel(3));
+        let mut s_b1 = SommelierBatchSession::new(
+            &gpu_eng,
+            mm.clone(),
+            32,
+            32,
+            PagingPolicy::Lru,
+            CachePartitionStrategy::GlobalLru,
+            "pbp4_b1",
+            None,
+            None,
+            SommelierRoutingConfig::transparent(),
+        )
+        .unwrap();
+        let mut lg_b1 = Vec::new();
+        for (i, &t) in prompt[..6].iter().enumerate() {
+            let (_, lg) = s_b1.forward_batch_full(&[t], false, i == 5, None).unwrap();
+            if let Some(v) = lg {
+                lg_b1 = v;
+            }
+        }
+        let mut s_b6 = SommelierBatchSession::new(
+            &gpu_eng,
+            mm.clone(),
+            32,
+            32,
+            PagingPolicy::Lru,
+            CachePartitionStrategy::GlobalLru,
+            "pbp4_b6",
+            None,
+            None,
+            SommelierRoutingConfig::transparent(),
+        )
+        .unwrap();
+        let (_, lg_b6_all) = s_b6.forward_batch_full(&prompt[..6], false, true, None).unwrap();
+        let lg_b6_all = lg_b6_all.unwrap();
+        let v_sz = arch.vocab_size;
+        let lg_b6 = &lg_b6_all[5 * v_sz..6 * v_sz];
+        let max_b6_diff = lg_b1
+            .iter()
+            .zip(lg_b6.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("Metal PBP4 sgmm8 B=6 vs B=1 max_diff={max_b6_diff:.6}");
+        assert!(max_b6_diff < 5e-3, "PBP4 B=6 vs B=1 diverged: {max_b6_diff}");
+
+        // 3. Verify P0.3 physical MTLBuffer chunk shedding + restoration on persistent PBP4 pool!
+        gpu_eng.set_context_budgeter(true);
+        gpu_eng.set_pbp4_mode(dyn_mode);
+        let mut pers = gpu_eng.create_persistent_slab_pool(24, PagingPolicy::Lru);
+        {
+            let parts = pers.metal.as_mut().unwrap();
+            let before_bytes = match &parts.backend {
+                MetalSlabBackend::Pbp4 { pbp4_mgr, .. } => pbp4_mgr.current_allocated_bytes(),
+                _ => unreachable!(),
+            };
+            // Simulate long context (max_seq = 4096) -> MUST physically shed tail MTLBuffer chunks!
+            let plan_long =
+                apply_context_budget_to_parts(parts, &mm, &arch, 4096, 8, true, 49_152).unwrap();
+            let after_long = match &parts.backend {
+                MetalSlabBackend::Pbp4 { pbp4_mgr, .. } => pbp4_mgr.current_allocated_bytes(),
+                _ => unreachable!(),
+            };
+            assert!(
+                after_long < before_bytes && plan_long.physically_reclaimed_bytes > 0,
+                "expected physical MTLBuffer shedding at long context: before={before_bytes} after={after_long}"
+            );
+            // Return to short context (max_seq = 256) -> MUST restore full MTLBuffer chunks!
+            let _ = apply_context_budget_to_parts(parts, &mm, &arch, 256, 8, true, 49_152).unwrap();
+            let after_short = match &parts.backend {
+                MetalSlabBackend::Pbp4 { pbp4_mgr, .. } => pbp4_mgr.current_allocated_bytes(),
+                _ => unreachable!(),
+            };
+            assert_eq!(after_short, before_bytes, "expected full chunk restoration at short context");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

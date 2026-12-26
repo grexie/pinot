@@ -1064,7 +1064,7 @@ pub fn quantize_f32_to_pbp4_g64_weighted(
     gamma_q2: f32,
     gamma_q3: f32,
 ) -> Pbp4G64Planes {
-    const ALPHAS: [f32; 6] = [1.0, 0.96, 0.92, 0.88, 0.84, 0.80];
+    const ALPHAS: [f32; 3] = [1.0, 0.92, 0.84];
     let n_blocks = src.len().div_ceil(PBP4_G64_BLOCK_SIZE);
     let mut base_q2 = vec![0u8; n_blocks * PBP4_G64_BASE_Q2_BYTES];
     let mut delta_q3 = vec![0u8; n_blocks * PBP4_G64_DELTA_Q3_BYTES];
@@ -1073,6 +1073,9 @@ pub fn quantize_f32_to_pbp4_g64_weighted(
     let mut imp = [1.0f32; PBP4_G64_BLOCK_SIZE];
     let mut qs = [0u8; PBP4_G64_BLOCK_SIZE];
     let [lam4, lam3, lam2] = level_weights;
+    let lam_sum = lam4 + lam3 + lam2;
+    let c3_off = 7.5 - 7.0 * gamma_q3;
+    let c2_off = 7.5 - 6.0 * gamma_q2;
 
     for b in 0..n_blocks {
         let base = b * PBP4_G64_BLOCK_SIZE;
@@ -1138,18 +1141,16 @@ pub fn quantize_f32_to_pbp4_g64_weighted(
                     let w = block[i];
                     let wt = imp[i];
                     let q4 = ((w - mn_cur) * inv_cur).round().clamp(0.0, 15.0);
-                    let q3_eff = 7.5 + gamma_q3 * ((q4 as u8 & 0x0E) as f32 + 0.5 - 7.5);
-                    let q2_eff = 7.5 + gamma_q2 * ((q4 as u8 & 0x0C) as f32 + 1.5 - 7.5);
-                    for (lam, qeff) in [(lam4, q4), (lam3, q3_eff), (lam2, q2_eff)] {
-                        if lam > 0.0 {
-                            let lwt = lam * wt;
-                            sw0 += lwt;
-                            sq += lwt * qeff;
-                            sq2 += lwt * qeff * qeff;
-                            sw += lwt * w;
-                            sqw += lwt * qeff * w;
-                        }
-                    }
+                    let qi = q4 as u8;
+                    let q3_eff = c3_off + gamma_q3 * ((qi & 0x0E) as f32);
+                    let q2_eff = c2_off + gamma_q2 * ((qi & 0x0C) as f32);
+                    let lq = lam4 * q4 + lam3 * q3_eff + lam2 * q2_eff;
+                    let lq2 = lam4 * q4 * q4 + lam3 * q3_eff * q3_eff + lam2 * q2_eff * q2_eff;
+                    sw0 += wt * lam_sum;
+                    sq += wt * lq;
+                    sq2 += wt * lq2;
+                    sw += wt * lam_sum * w;
+                    sqw += wt * lq * w;
                 }
                 let det = sw0 * sq2 - sq * sq;
                 if det > 1e-9 {
@@ -1306,6 +1307,180 @@ pub fn dequantize_pbp4_g64_to_f32(
         }
     }
     Ok(out)
+}
+
+/// Directly trans-quantizes an existing `Q4_0` matrix (`n_elems` weights) into Sommelier v9
+/// **Progressive Bit-Plane 4-bit (`PBP4_G64`)** streams (`P2`, `P3`, `P4`).
+pub fn quantize_q4_0_to_pbp4_g64_weighted(
+    q4_raw: &[u8],
+    n_elems: usize,
+    cols: usize,
+    col_weights: Option<&[f32]>,
+    level_weights: [f32; 3],
+    gamma_q2: f32,
+    gamma_q3: f32,
+) -> Result<Pbp4G64Planes> {
+    let f32_vals = dequantize_q4_0_to_f32(q4_raw, n_elems)?;
+    Ok(quantize_f32_to_pbp4_g64_weighted(
+        &f32_vals,
+        cols,
+        col_weights,
+        level_weights,
+        gamma_q2,
+        gamma_q3,
+    ))
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn matvec_pbp4_g64_rows(
+    base_q2: &[u8],
+    delta_q3: Option<&[u8]>,
+    delta_q4: Option<&[u8]>,
+    bits: u8,
+    gamma_q2: f32,
+    gamma_q3: f32,
+    blocks_per_row: usize,
+    row_start: usize,
+    x: &[f32],
+    out_slice: &mut [f32],
+) {
+    let use_p3 = bits >= 3 && delta_q3.is_some();
+    let use_p4 = bits >= 4 && delta_q3.is_some() && delta_q4.is_some();
+    for (local_r, out_val) in out_slice.iter_mut().enumerate() {
+        let r = row_start + local_r;
+        let mut acc = 0.0_f32;
+        let row_block_base = r * blocks_per_row;
+        for b in 0..blocks_per_row {
+            let bi = row_block_base + b;
+            let ob2 = bi * PBP4_G64_BASE_Q2_BYTES;
+            let sc = f16_to_f32(u16::from_le_bytes([base_q2[ob2], base_q2[ob2 + 1]]));
+            let mn = f16_to_f32(u16::from_le_bytes([base_q2[ob2 + 2], base_q2[ob2 + 3]]));
+            let obd = bi * PBP4_G64_DELTA_Q3_BYTES;
+            let (b1_0, b1_1) = if use_p3 {
+                let d3 = delta_q3.unwrap();
+                (
+                    u32::from_le_bytes([d3[obd], d3[obd + 1], d3[obd + 2], d3[obd + 3]]),
+                    u32::from_le_bytes([d3[obd + 4], d3[obd + 5], d3[obd + 6], d3[obd + 7]]),
+                )
+            } else {
+                (0, 0)
+            };
+            let (b0_0, b0_1) = if use_p4 {
+                let d4 = delta_q4.unwrap();
+                (
+                    u32::from_le_bytes([d4[obd], d4[obd + 1], d4[obd + 2], d4[obd + 3]]),
+                    u32::from_le_bytes([d4[obd + 4], d4[obd + 5], d4[obd + 6], d4[obd + 7]]),
+                )
+            } else {
+                (0, 0)
+            };
+            let col_base = b * PBP4_G64_BLOCK_SIZE;
+            let xb = &x[col_base..col_base + PBP4_G64_BLOCK_SIZE];
+            let mut q_msb = 0.0_f32;
+            let mut q_b1 = 0.0_f32;
+            let mut q_b0 = 0.0_f32;
+            let mut xsum = 0.0_f32;
+            for w_idx in 0..4 {
+                let msb_w = u32::from_le_bytes([
+                    base_q2[ob2 + 4 + w_idx * 4],
+                    base_q2[ob2 + 5 + w_idx * 4],
+                    base_q2[ob2 + 6 + w_idx * 4],
+                    base_q2[ob2 + 7 + w_idx * 4],
+                ]);
+                let b1_16 = if w_idx < 2 { b1_0 } else { b1_1 } >> ((w_idx & 1) * 16);
+                let b0_16 = if w_idx < 2 { b0_0 } else { b0_1 } >> ((w_idx & 1) * 16);
+                let xw = &xb[w_idx * 16..w_idx * 16 + 16];
+                for j in 0..16 {
+                    let xv = xw[j];
+                    xsum += xv;
+                    q_msb += (((msb_w >> (j * 2)) & 3) as f32) * xv;
+                    if use_p3 {
+                        q_b1 += (((b1_16 >> j) & 1) as f32) * xv;
+                        if use_p4 {
+                            q_b0 += (((b0_16 >> j) & 1) as f32) * xv;
+                        }
+                    }
+                }
+            }
+            if !use_p3 {
+                acc += (4.0 * gamma_q2 * sc) * q_msb + (mn + sc * (7.5 - 6.0 * gamma_q2)) * xsum;
+            } else if !use_p4 {
+                acc += (gamma_q3 * sc) * (4.0 * q_msb + 2.0 * q_b1)
+                    + (mn + sc * (7.5 - 7.0 * gamma_q3)) * xsum;
+            } else {
+                acc += sc * (4.0 * q_msb + 2.0 * q_b1 + q_b0) + mn * xsum;
+            }
+        }
+        *out_val = acc;
+    }
+}
+
+/// Fused Sommelier v9 `PBP4_G64` CPU matrix-vector product executing at Level 2, 3, or 4 directly
+/// from separate bit-plane buffers (bit-exact algebraic match to Metal `solid_moe_pbp4_mega_*_1tok`).
+#[allow(clippy::too_many_arguments)]
+pub fn matvec_pbp4_g64_cpu(
+    base_q2: &[u8],
+    delta_q3: Option<&[u8]>,
+    delta_q4: Option<&[u8]>,
+    bits: u8,
+    gamma_q2: f32,
+    gamma_q3: f32,
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+) {
+    if cols % PBP4_G64_BLOCK_SIZE == 0 {
+        let blocks_per_row = cols / PBP4_G64_BLOCK_SIZE;
+        #[cfg(not(target_arch = "wasm32"))]
+        if rows >= 64 && rows.saturating_mul(cols) >= 131_072 {
+            let out_ptr = out.as_mut_ptr() as usize;
+            thread_pool::MatvecPool::global().parallel_rows(rows, |r_start, r_end| {
+                let out_slice = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        (out_ptr as *mut f32).add(r_start),
+                        r_end - r_start,
+                    )
+                };
+                matvec_pbp4_g64_rows(
+                    base_q2,
+                    delta_q3,
+                    delta_q4,
+                    bits,
+                    gamma_q2,
+                    gamma_q3,
+                    blocks_per_row,
+                    r_start,
+                    x,
+                    out_slice,
+                );
+            });
+            return;
+        }
+        matvec_pbp4_g64_rows(
+            base_q2,
+            delta_q3,
+            delta_q4,
+            bits,
+            gamma_q2,
+            gamma_q3,
+            blocks_per_row,
+            0,
+            x,
+            &mut out[..rows],
+        );
+    } else if let Ok(flat) = dequantize_pbp4_g64_to_f32(
+        base_q2,
+        delta_q3,
+        delta_q4,
+        bits,
+        gamma_q2,
+        gamma_q3,
+        rows * cols,
+    ) {
+        matvec_f32_cpu(&flat, rows, cols, x, out);
+    }
 }
 
 #[inline]

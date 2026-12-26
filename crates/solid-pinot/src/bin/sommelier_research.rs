@@ -18,9 +18,10 @@
 use anyhow::{anyhow, bail, Result};
 use serde_json::json;
 use solid_pinot::{
-    repack_sommelier_3tier_precision, repack_sommelier_tiered_precision, CachePartitionStrategy,
-    ExpertKey, PagingPolicy, PinotBottle, PinotModel, PinotTokenizer, SommelierBottleEvalResult,
-    SommelierGpuEngine, SommelierRoutingConfig, WorkloadActivationTrace,
+    repack_sommelier_3tier_precision, repack_sommelier_pbp4, repack_sommelier_tiered_precision,
+    CachePartitionStrategy, ExpertKey, PagingPolicy, Pbp4PrecisionMode, PinotBottle, PinotModel,
+    PinotTokenizer, SommelierBottleEvalResult, SommelierGpuEngine, SommelierRoutingConfig,
+    WorkloadActivationTrace,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -230,12 +231,13 @@ fn parse_policy(spec: &str) -> Result<PagingPolicy> {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let Some(cmd) = args.get(1).map(|s| s.as_str()) else {
-        bail!("usage: sommelier_research <capture-calib|repack-tiered|repack-3tier|eval-tiered|bench-spec|diagnose-quality|bench-code|bench-sustained|bench-pbp4> ...");
+        bail!("usage: sommelier_research <capture-calib|repack-tiered|repack-3tier|repack-pbp4|eval-tiered|bench-spec|diagnose-quality|bench-code|bench-sustained|bench-pbp4> ...");
     };
 
     match cmd {
         "repack-tiered" => cmd_repack_tiered(&args[2..]),
         "repack-3tier" => cmd_repack_3tier(&args[2..]),
+        "repack-pbp4" => cmd_repack_pbp4(&args[2..]),
         "eval-tiered" => cmd_eval_tiered(&args[2..]),
         "bench-spec" => cmd_bench_spec(&args[2..]),
         "capture-trace" | "capture-calib" => cmd_capture_calib(&args[2..]),
@@ -319,6 +321,50 @@ fn cmd_repack_3tier(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn cmd_repack_pbp4(args: &[String]) -> Result<()> {
+    let src = PathBuf::from(parse_arg(args, "--src").ok_or_else(|| anyhow!("--src required"))?);
+    let dst = PathBuf::from(parse_arg(args, "--dst").ok_or_else(|| anyhow!("--dst required"))?);
+    let gamma_q2: f32 = parse_arg(args, "--gamma-q2")
+        .unwrap_or_else(|| "0.90".into())
+        .parse()?;
+    let gamma_q3: f32 = parse_arg(args, "--gamma-q3")
+        .unwrap_or_else(|| "0.99".into())
+        .parse()?;
+    let level_weights: [f32; 3] = if let Some(ws) = parse_arg(args, "--weights") {
+        let parts: Vec<f32> = ws
+            .split(',')
+            .map(|s| s.trim().parse::<f32>())
+            .collect::<std::result::Result<_, _>>()?;
+        if parts.len() != 3 {
+            bail!("--weights must have 3 comma-separated floats (e.g. 0.45,0.40,0.15)");
+        }
+        [parts[0], parts[1], parts[2]]
+    } else {
+        [0.45, 0.40, 0.15]
+    };
+    let hess: Option<Vec<Vec<f32>>> = if let Some(hp) = parse_arg(args, "--hessian") {
+        let txt = std::fs::read_to_string(&hp)?;
+        let h: Vec<Vec<f32>> = serde_json::from_str(&txt)?;
+        eprintln!("[repack-pbp4] loaded Hessian diag {} ({} layers)", hp, h.len());
+        Some(h)
+    } else {
+        None
+    };
+    let (_hdr, rep) = repack_sommelier_pbp4(
+        &src,
+        &dst,
+        hess.as_deref(),
+        level_weights,
+        gamma_q2,
+        gamma_q3,
+    )?;
+    println!("{}", serde_json::to_string_pretty(&rep)?);
+    if let Some(out_path) = parse_arg(args, "--out") {
+        std::fs::write(&out_path, serde_json::to_string_pretty(&rep)?)?;
+    }
+    Ok(())
+}
+
 fn cmd_eval_tiered(args: &[String]) -> Result<()> {
     let teacher_path =
         PathBuf::from(parse_arg(args, "--teacher").ok_or_else(|| anyhow!("--teacher required"))?);
@@ -372,11 +418,24 @@ fn cmd_eval_tiered(args: &[String]) -> Result<()> {
     let mut results: Vec<SommelierBottleEvalResult> = vec![teacher_res];
 
     for spec in candidates_arg.split(',').filter(|s| !s.trim().is_empty()) {
-        let (label, path_str) = spec
+        let (label, rhs) = spec
             .split_once('=')
-            .ok_or_else(|| anyhow!("candidate must be label=path, got '{spec}'"))?;
-        eprintln!("[eval-tiered] loading candidate '{label}': {path_str}");
-        let cand_eng = SommelierGpuEngine::open(path_str.trim(), nocache)?;
+            .ok_or_else(|| anyhow!("candidate must be label=path[@pbp4_mode], got '{spec}'"))?;
+        let (path_str, pbp4_mode_opt) = match rhs.trim().rsplit_once('@') {
+            Some((p, m)) => (p.trim(), Some(Pbp4PrecisionMode::parse_cli(m.trim())?)),
+            None => (rhs.trim(), None),
+        };
+        eprintln!(
+            "[eval-tiered] loading candidate '{label}': {path_str}{}",
+            pbp4_mode_opt
+                .as_ref()
+                .map(|m| format!(" (pbp4={})", m.label()))
+                .unwrap_or_default()
+        );
+        let mut cand_eng = SommelierGpuEngine::open(path_str, nocache)?;
+        if let Some(m) = pbp4_mode_opt {
+            cand_eng.set_pbp4_mode(m);
+        }
         let (cand_res, _) = cand_eng.eval_bottle_quality_and_speed(
             label.trim(),
             HELD_OUT_EVAL_TEXT,
@@ -390,8 +449,25 @@ fn cmd_eval_tiered(args: &[String]) -> Result<()> {
             Some(&teacher_lps),
             false,
         )?;
+        let pbp4_note = cand_res
+            .pbp4_eval
+            .as_ref()
+            .map(|p| {
+                format!(
+                    " | pbp4[eval]: bpp={:.2} L2/3/4={}/{}/{} prom={}/{} dem={}/{}",
+                    p.effective_mean_bpp,
+                    p.dispatches_l2,
+                    p.dispatches_l3,
+                    p.dispatches_l4,
+                    p.promotions_l2_to_l3,
+                    p.promotions_l3_to_l4,
+                    p.demotions_l4_to_l3,
+                    p.demotions_l3_to_l2,
+                )
+            })
+            .unwrap_or_default();
         eprintln!(
-            "[eval-tiered] {label}: ppl={:.3} ({:.4}x) KL={:.4} top1={:.1}% hit={:.1}% ssd_dec={:.1}MB/tok stall_dec={:.1}ms/tok dec={:.2}tok/s",
+            "[eval-tiered] {label}: ppl={:.3} ({:.4}x) KL={:.4} top1={:.1}% hit={:.1}% ssd_dec={:.1}MB/tok stall_dec={:.1}ms/tok dec={:.2}tok/s{pbp4_note}",
             cand_res.perplexity,
             cand_res.perplexity / results[0].perplexity.max(1e-6),
             cand_res.mean_kl_vs_q4_teacher,
@@ -482,7 +558,13 @@ fn cmd_bench_spec(args: &[String]) -> Result<()> {
             (None, Some(Arc::new(PinotModel::from_bottle(&draft_bottle)?)), id, eos)
         }
     };
-    let eng = SommelierGpuEngine::open(&bottle_path, nocache)?;
+    let mut eng = SommelierGpuEngine::open(&bottle_path, nocache)?;
+    if let Some(m) = parse_arg(args, "--pbp4-mode") {
+        eng.set_pbp4_mode(Pbp4PrecisionMode::parse_cli(&m)?);
+    }
+    if has_flag(args, "--no-context-budget") {
+        eng.set_context_budgeter(false);
+    }
     let part = parse_partition(&part_spec, eng.arch.n_layers)?;
     let rcfg = parse_routing(&routing_spec, eng.arch.top_k)?;
     let pol = parse_policy(&policy_spec)?;
@@ -1012,7 +1094,12 @@ fn cmd_bench_code(args: &[String]) -> Result<()> {
     let nocache = has_flag(args, "--nocache");
     let swap_start_mb = read_macos_swap_used_mb();
 
-    let eng = SommelierGpuEngine::open(&bottle_path, nocache)?;
+    let mut eng = SommelierGpuEngine::open(&bottle_path, nocache)?;
+    if let Some(m) = parse_arg(args, "--pbp4-mode") {
+        eng.set_pbp4_mode(Pbp4PrecisionMode::parse_cli(&m)?);
+    }
+    let ctx_budget_enabled = !has_flag(args, "--no-context-budget");
+    eng.set_context_budgeter(ctx_budget_enabled);
     let tok_codec = PinotTokenizer::from_data(&eng.somm_file.header.tokenizer);
     let rcfg = parse_routing(&routing_spec, eng.arch.top_k)?;
     let pol = parse_policy(&policy_spec)?;
@@ -1219,7 +1306,12 @@ fn cmd_bench_sustained(args: &[String]) -> Result<()> {
     let nocache = has_flag(args, "--nocache");
     let swap_start_mb = read_macos_swap_used_mb();
 
-    let eng = SommelierGpuEngine::open(&bottle_path, nocache)?;
+    let mut eng = SommelierGpuEngine::open(&bottle_path, nocache)?;
+    if let Some(m) = parse_arg(args, "--pbp4-mode") {
+        eng.set_pbp4_mode(Pbp4PrecisionMode::parse_cli(&m)?);
+    }
+    let ctx_budget_enabled = !has_flag(args, "--no-context-budget");
+    eng.set_context_budgeter(ctx_budget_enabled);
     let tok_codec = PinotTokenizer::from_data(&eng.somm_file.header.tokenizer);
     let rcfg = parse_routing(&routing_spec, eng.arch.top_k)?;
     let mut persistent = eng.create_persistent_slab_pool(cap, PagingPolicy::Lru);
@@ -1302,8 +1394,32 @@ fn cmd_bench_sustained(args: &[String]) -> Result<()> {
             rustc_passed = Some(r_ok);
         }
 
+        let ctx_note = tel
+            .context_budget
+            .as_ref()
+            .map(|cb| {
+                format!(
+                    " ctx_reclaim={:.0}MB",
+                    cb.physically_reclaimed_bytes as f64 / (1024.0 * 1024.0)
+                )
+            })
+            .unwrap_or_default();
+        let pbp4_note = tel
+            .pbp4
+            .as_ref()
+            .map(|p| {
+                format!(
+                    " bpp={:.2} prom={}/{} dem={}/{}",
+                    p.effective_mean_bpp,
+                    p.promotions_l2_to_l3,
+                    p.promotions_l3_to_l4,
+                    p.demotions_l4_to_l3,
+                    p.demotions_l3_to_l2,
+                )
+            })
+            .unwrap_or_default();
         eprintln!(
-            "[bench-sustained] {:28} prompt={:>3}t gen={:>3}t pre={:>6.0}ms dec={:>6.0}ms ({:>5.2} tok/s) hit={:>5.1}% ssd={:>5.1}MB/t swap_d={:.1}MB finish={} rustc={:?}/{:?}",
+            "[bench-sustained] {:28} prompt={:>3}t gen={:>3}t pre={:>6.0}ms dec={:>6.0}ms ({:>5.2} tok/s) hit={:>5.1}% ssd={:>5.1}MB/t swap_d={:.1}MB{ctx_note}{pbp4_note} finish={} rustc={:?}/{:?}",
             name,
             p_toks.len(),
             gen_ids.len(),
@@ -1330,6 +1446,8 @@ fn cmd_bench_sustained(args: &[String]) -> Result<()> {
             "streamed_callbacks": streamed_callbacks,
             "finish_reason": finish_reason,
             "swap_delta_mb": (swap_w1 - swap_w0).max(0.0),
+            "pbp4": tel.pbp4,
+            "context_budget": tel.context_budget,
             "rustc_compiled": rustc_compiled,
             "rustc_passed": rustc_passed,
             "rustc_error": rustc_err,

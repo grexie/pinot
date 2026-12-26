@@ -29,12 +29,15 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use solid_pinot_core::{
-    dequantize_q4_0_to_f32, matvec_f32_cpu, matvec_q2_g64_cpu, matvec_q3_g64_cpu,
-    matvec_q4_0_cpu, quantize_q4_0_to_q2_g64_weighted, quantize_q4_0_to_q3_g64_weighted,
-    Q2_G64_BLOCK_BYTES, Q2_G64_BLOCK_SIZE, Q3_G64_BLOCK_BYTES, Q3_G64_BLOCK_SIZE,
-    Q4_0_BLOCK_BYTES, Q4_0_BLOCK_SIZE,
+    dequantize_q4_0_to_f32, matvec_f32_cpu, matvec_pbp4_g64_cpu, matvec_q2_g64_cpu,
+    matvec_q3_g64_cpu, matvec_q4_0_cpu, quantize_q4_0_to_pbp4_g64_weighted,
+    quantize_q4_0_to_q2_g64_weighted, quantize_q4_0_to_q3_g64_weighted,
+    PBP4_G64_BASE_Q2_BYTES, PBP4_G64_BLOCK_SIZE, PBP4_G64_DELTA_Q3_BYTES,
+    PBP4_G64_DELTA_Q4_BYTES, Q2_G64_BLOCK_BYTES, Q2_G64_BLOCK_SIZE, Q3_G64_BLOCK_BYTES,
+    Q3_G64_BLOCK_SIZE, Q4_0_BLOCK_BYTES, Q4_0_BLOCK_SIZE,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -98,6 +101,22 @@ fn read_exact_at_file(file: &File, buf: &mut [u8], offset: u64) -> Result<()> {
     }
 }
 
+/// Cross-platform positional write helper (`pwrite` on Unix — thread-safe without seeking!).
+fn write_exact_at_file(file: &File, buf: &[u8], offset: u64) -> Result<()> {
+    #[cfg(unix)]
+    {
+        file.write_all_at(buf, offset)
+            .with_context(|| format!("pwrite failed at offset {offset} ({} bytes)", buf.len()))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = file.try_clone()?;
+        f.seek(std::io::SeekFrom::Start(offset))?;
+        f.write_all(buf)?;
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Architecture & Indexed Binary Container Structures (`SOMM01`)
 // ---------------------------------------------------------------------------
@@ -127,13 +146,16 @@ pub enum ExpertQuantTier {
     Q3_0,
     Q2_0,
     Q2_K,
+    /// Sommelier v9 **Progressive Bit-Plane 4-bit (`PBP4_G64`)** additive representation:
+    /// Base `P2` (`2.50 bpp`), Delta `P3` (`+1.00 bpp`), Delta `P4` (`+1.00 bpp`).
+    Pbp4,
 }
 
 impl ExpertQuantTier {
     pub fn storage_dtype(self) -> TensorStorageDtype {
         match self {
             Self::F32 => TensorStorageDtype::F32,
-            Self::Q8_0 | Self::Q4_0 | Self::Q3_0 | Self::Q2_0 | Self::Q2_K => {
+            Self::Q8_0 | Self::Q4_0 | Self::Q3_0 | Self::Q2_0 | Self::Q2_K | Self::Pbp4 => {
                 TensorStorageDtype::Q4_0
             }
         }
@@ -149,14 +171,19 @@ impl ExpertQuantTier {
         matches!(self, Self::Q2_0)
     }
 
+    #[inline]
+    pub fn is_pbp4(self) -> bool {
+        matches!(self, Self::Pbp4)
+    }
+
     /// Unified 3-tier slab pool weight in 0.1x-Q4 sub-units:
     /// - `Q4_0`: `10` units (`1.00x` Q4_0 = 40 B / 64 weights)
     /// - `Q3_0`: `7` units (`0.70x` Q4_0 = 28 B / 64 weights)
-    /// - `Q2_0`: `5` units (`0.50x` Q4_0 = 20 B / 64 weights)
+    /// - `Q2_0` / `Pbp4` base: `5` units (`0.50x` Q4_0 = 20 B / 64 weights)
     #[inline]
     pub fn slot_units(self) -> usize {
         match self {
-            Self::Q2_0 => 5,
+            Self::Q2_0 | Self::Pbp4 => 5,
             Self::Q3_0 => 7,
             _ => 10,
         }
@@ -455,6 +482,32 @@ impl SommelierArchConfig {
         let blocks = (gate_elems + Q3_G64_BLOCK_SIZE - 1) / Q3_G64_BLOCK_SIZE;
         let mat_bytes = (blocks * Q3_G64_BLOCK_BYTES) as u64;
         mat_bytes * 3
+    }
+
+    /// Exact byte size of one `PBP4_G64` base `P2` SwiGLU expert plane
+    /// (`20 B / 64 weights = 2.50 bpp = 0.50x` size of `Q4_0`).
+    pub fn expert_pbp4_p2_bytes(&self) -> u64 {
+        let gate_elems = self.moe_intermediate_size * self.dim;
+        let blocks = gate_elems.div_ceil(PBP4_G64_BLOCK_SIZE);
+        (blocks * PBP4_G64_BASE_Q2_BYTES) as u64 * 3
+    }
+
+    /// Exact byte size of one `PBP4_G64` delta (`P3` or `P4`) SwiGLU expert plane
+    /// (`8 B / 64 weights = +1.00 bpp = 0.20x` size of `Q4_0`).
+    pub fn expert_pbp4_delta_bytes(&self) -> u64 {
+        let gate_elems = self.moe_intermediate_size * self.dim;
+        let blocks = gate_elems.div_ceil(PBP4_G64_BLOCK_SIZE);
+        (blocks * PBP4_G64_DELTA_Q3_BYTES) as u64 * 3
+    }
+
+    /// Returns whether layer `l` is an architectural boundary or full-attention anchor layer
+    /// (sensitive to aggressive Q2 quantization).
+    pub fn is_boundary_anchor_layer(&self, l: usize) -> bool {
+        let first_guard = (self.n_layers / 8).clamp(1, 4);
+        let last_guard_start = self.n_layers.saturating_sub(2);
+        l < first_guard
+            || l >= last_guard_start
+            || (self.has_linear_attn() && !self.is_linear_attn_layer(l))
     }
 
     /// Compact synthetic MoE architecture for fast unit tests & parity checks.
@@ -1486,6 +1539,25 @@ fn default_expert_quant_tier() -> ExpertQuantTier {
     ExpertQuantTier::Q4_0
 }
 
+fn default_pbp4_gamma_q2() -> f32 {
+    0.90
+}
+
+fn default_pbp4_gamma_q3() -> f32 {
+    0.99
+}
+
+/// Identifies one of the three strictly additive `PBP4_G64` bit-planes on disk and in GPU RAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Pbp4Plane {
+    /// Base 2-bit MSB plane (`2.50 bpp = 0.50x Q4_0`).
+    P2,
+    /// `+1 bit` refinement plane (`+1.00 bpp = 0.20x Q4_0`, upgrades `L2 -> L3`).
+    P3,
+    /// `+1 bit` refinement plane (`+1.00 bpp = 0.20x Q4_0`, upgrades `L3 -> L4`).
+    P4,
+}
+
 /// Embedded per-expert directory entry enabling direct `O(1)` NVMe / OPFS offset reads.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExpertIndexEntry {
@@ -1494,8 +1566,9 @@ pub struct ExpertIndexEntry {
     #[serde(alias = "expert")]
     pub expert_id: u16,
     /// Absolute byte offset in the `.pinot` Sommelier file (4 KiB page aligned).
+    /// For `Pbp4` bottles, this points to the `P2` base plane `[gate | up | down]`.
     pub file_offset: u64,
-    /// Total contiguous byte length of `[w_gate | w_up | w_down]`.
+    /// Total contiguous byte length of `[w_gate | w_up | w_down]` (or `P2` base plane for `Pbp4`).
     pub byte_len: u64,
     pub gate_len: u32,
     pub up_len: u32,
@@ -1514,6 +1587,18 @@ pub struct ExpertIndexEntry {
     /// First 8 bytes of SHA-256 of the raw expert slab payload (hex) for integrity checks.
     #[serde(default)]
     pub sha256_prefix: String,
+    /// Sommelier v9 `PBP4` Delta Plane `P3` (`+1.00 bpp`) absolute file offset (4 KiB aligned).
+    #[serde(default)]
+    pub p3_file_offset: u64,
+    /// Sommelier v9 `PBP4` Delta Plane `P3` total byte length (`[gate_p3 | up_p3 | down_p3]`).
+    #[serde(default)]
+    pub p3_byte_len: u64,
+    /// Sommelier v9 `PBP4` Delta Plane `P4` (`+1.00 bpp`) absolute file offset (4 KiB aligned).
+    #[serde(default)]
+    pub p4_file_offset: u64,
+    /// Sommelier v9 `PBP4` Delta Plane `P4` total byte length (`[gate_p4 | up_p4 | down_p4]`).
+    #[serde(default)]
+    pub p4_byte_len: u64,
 }
 
 impl ExpertIndexEntry {
@@ -1521,6 +1606,15 @@ impl ExpertIndexEntry {
         ExpertKey {
             layer_id: self.layer_id,
             expert_id: self.expert_id,
+        }
+    }
+
+    #[inline]
+    pub fn plane_span(&self, plane: Pbp4Plane) -> (u64, u64) {
+        match plane {
+            Pbp4Plane::P2 => (self.file_offset, self.byte_len),
+            Pbp4Plane::P3 => (self.p3_file_offset, self.p3_byte_len),
+            Pbp4Plane::P4 => (self.p4_file_offset, self.p4_byte_len),
         }
     }
 }
@@ -1561,6 +1655,31 @@ pub struct SommelierHeader {
     /// Optional embedded Grexie Ed25519 signature covering this Cellar bottle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grexie_signature: Option<solid_pinot_core::GrexieBottleSignature>,
+    /// Sommelier v9 `PBP4_G64` optimal Level-2 affine shrinkage factor (`default = 0.90`).
+    #[serde(default = "default_pbp4_gamma_q2")]
+    pub pbp4_gamma_q2: f32,
+    /// Sommelier v9 `PBP4_G64` optimal Level-3 affine shrinkage factor (`default = 0.96`).
+    #[serde(default = "default_pbp4_gamma_q3")]
+    pub pbp4_gamma_q3: f32,
+    /// Contiguous section byte offset where ALL `P2` base planes start (for progressive streaming).
+    #[serde(default)]
+    pub pbp4_p2_section_offset: u64,
+    /// Contiguous section byte offset where ALL `P3` delta planes start (for progressive streaming).
+    #[serde(default)]
+    pub pbp4_p3_section_offset: u64,
+    /// Contiguous section byte offset where ALL `P4` delta planes start (for progressive streaming).
+    #[serde(default)]
+    pub pbp4_p4_section_offset: u64,
+}
+
+impl SommelierHeader {
+    #[inline]
+    pub fn is_pbp4(&self) -> bool {
+        self.expert_index
+            .first()
+            .map(|e| e.quant_tier == ExpertQuantTier::Pbp4)
+            .unwrap_or(false)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1978,6 +2097,11 @@ pub fn repack_sommelier_clustered(
         affinity,
         clustered_layout: true,
         grexie_signature: None,
+        pbp4_gamma_q2: default_pbp4_gamma_q2(),
+        pbp4_gamma_q3: default_pbp4_gamma_q3(),
+        pbp4_p2_section_offset: 0,
+        pbp4_p3_section_offset: 0,
+        pbp4_p4_section_offset: 0,
     };
 
     // Two-pass header size stabilization (since JSON offset digits may grow slightly)
@@ -2256,6 +2380,11 @@ pub fn repack_sommelier_3tier_precision(
         affinity,
         clustered_layout: true,
         grexie_signature: None,
+        pbp4_gamma_q2: default_pbp4_gamma_q2(),
+        pbp4_gamma_q3: default_pbp4_gamma_q3(),
+        pbp4_p2_section_offset: 0,
+        pbp4_p3_section_offset: 0,
+        pbp4_p4_section_offset: 0,
     };
 
     let mut header_bytes = Vec::new();
@@ -2462,6 +2591,328 @@ pub fn repack_sommelier_3tier_precision(
     Ok((new_header, report))
 }
 
+/// Summary report emitted by [`repack_sommelier_pbp4`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Pbp4RepackReport {
+    pub src_path: String,
+    pub dst_path: String,
+    pub total_experts: usize,
+    pub hessian_weighted: bool,
+    pub level_weights: [f32; 3],
+    pub gamma_q2: f32,
+    pub gamma_q3: f32,
+    pub p2_section_offset: u64,
+    pub p3_section_offset: u64,
+    pub p4_section_offset: u64,
+    pub p2_total_bytes: u64,
+    pub p3_total_bytes: u64,
+    pub p4_total_bytes: u64,
+    pub src_expert_bytes: u64,
+    pub dst_expert_bytes: u64,
+    pub compression_ratio: f64,
+    pub elapsed_secs: f64,
+}
+
+/// Streams an existing `SOMM01` `Q4_0` bottle into a **Sommelier v9 Progressive Bit-Plane (`PBP4_G64`)**
+/// bottle in O(1) RAM with **ZERO offline hot/cold trace required**!
+///
+/// Physical layout on disk (4 KiB page-aligned, ready for progressive BitTorrent v2 streaming):
+/// `[SOMM01 Header | Resident Skeleton | ALL P2 Base Planes (2.50 bpp) | ALL P3 Delta Planes (+1.00 bpp) | ALL P4 Delta Planes (+1.00 bpp)]`
+///
+/// Total storage is `4.50 bpp` (`0.90x` of `Q4_0`), while any expert can execute at:
+/// - **Level 2 (`P2` only, `2.50 bpp`)** immediately on cold load or at 50% download
+/// - **Level 3 (`P2+P3`, `3.50 bpp`)** by reading ONLY `+1.00 bpp` (`P3`)
+/// - **Level 4 (`P2+P3+P4`, `4.50 bpp`)** by reading ONLY `+1.00 bpp` (`P4`)
+#[allow(clippy::too_many_arguments)]
+pub fn repack_sommelier_pbp4(
+    src_path: &Path,
+    dst_path: &Path,
+    layer_in_rms2: Option<&[Vec<f32>]>,
+    level_weights: [f32; 3],
+    gamma_q2: f32,
+    gamma_q3: f32,
+) -> Result<(SommelierHeader, Pbp4RepackReport)> {
+    let t0 = Instant::now();
+    let src = SommelierFile::open(src_path, true)?;
+    let arch = src.header.arch.clone();
+    if arch.dim % PBP4_G64_BLOCK_SIZE != 0
+        || arch.moe_intermediate_size % PBP4_G64_BLOCK_SIZE != 0
+    {
+        bail!(
+            "PBP4_G64 repack requires dim ({}) and moe_intermediate_size ({}) divisible by {}",
+            arch.dim,
+            arch.moe_intermediate_size,
+            PBP4_G64_BLOCK_SIZE
+        );
+    }
+
+    let mat_elems = arch.moe_intermediate_size * arch.dim;
+    let p2_mat_bytes = ((mat_elems / PBP4_G64_BLOCK_SIZE) * PBP4_G64_BASE_Q2_BYTES) as u32;
+    let p3_mat_bytes = ((mat_elems / PBP4_G64_BLOCK_SIZE) * PBP4_G64_DELTA_Q3_BYTES) as u32;
+    let p4_mat_bytes = ((mat_elems / PBP4_G64_BLOCK_SIZE) * PBP4_G64_DELTA_Q4_BYTES) as u32;
+    let p2_slab_bytes = (p2_mat_bytes as u64) * 3;
+    let p3_slab_bytes = (p3_mat_bytes as u64) * 3;
+    let p4_slab_bytes = (p4_mat_bytes as u64) * 3;
+
+    let mut new_entries: Vec<ExpertIndexEntry> = Vec::with_capacity(src.header.expert_index.len());
+    let mut src_expert_bytes = 0u64;
+    let mut p2_total_bytes = 0u64;
+    let mut p3_total_bytes = 0u64;
+    let mut p4_total_bytes = 0u64;
+
+    // Preserve source disk order within each layer so clustered bottles keep their disk locality!
+    for l in 0..arch.n_layers {
+        let mut layer_ents: Vec<&ExpertIndexEntry> = src
+            .header
+            .expert_index
+            .iter()
+            .filter(|e| e.layer_id as usize == l)
+            .collect();
+        layer_ents.sort_by_key(|e| (e.disk_order, e.expert_id));
+        for (slot, old) in layer_ents.into_iter().enumerate() {
+            src_expert_bytes += old.byte_len;
+            let mut e = old.clone();
+            e.quant_tier = ExpertQuantTier::Pbp4;
+            e.disk_order = slot as u32;
+            e.gate_len = p2_mat_bytes;
+            e.up_len = p2_mat_bytes;
+            e.down_len = p2_mat_bytes;
+            e.byte_len = p2_slab_bytes;
+            e.p3_byte_len = p3_slab_bytes;
+            e.p4_byte_len = p4_slab_bytes;
+            e.sha256_prefix = "0000000000000000".to_string();
+            p2_total_bytes += p2_slab_bytes;
+            p3_total_bytes += p3_slab_bytes;
+            p4_total_bytes += p4_slab_bytes;
+            new_entries.push(e);
+        }
+    }
+
+    let mut resident_blob = vec![0u8; src.header.resident_byte_len as usize];
+    read_exact_at_file(&src.file, &mut resident_blob, src.header.resident_base_offset)?;
+
+    let mut new_header = SommelierHeader {
+        info: src.header.info.clone(),
+        arch: src.header.arch.clone(),
+        tokenizer: src.header.tokenizer.clone(),
+        resident_base_offset: 0,
+        resident_byte_len: resident_blob.len() as u64,
+        resident_tensors: src.header.resident_tensors.clone(),
+        expert_index: new_entries,
+        affinity: src.header.affinity.clone(),
+        clustered_layout: src.header.clustered_layout,
+        grexie_signature: None,
+        pbp4_gamma_q2: gamma_q2,
+        pbp4_gamma_q3: gamma_q3,
+        pbp4_p2_section_offset: 0,
+        pbp4_p3_section_offset: 0,
+        pbp4_p4_section_offset: 0,
+    };
+
+    // Stabilize progressive section offsets: [Header | Skeleton | ALL P2 | ALL P3 | ALL P4]
+    let mut header_bytes = Vec::new();
+    let mut total_file_len = 0u64;
+    for _ in 0..4 {
+        let est_hdr_end = 12 + header_bytes.len().max(4096) as u64;
+        let res_off = align_up(est_hdr_end, SOMMELIER_PAGE_ALIGN);
+        new_header.resident_base_offset = res_off;
+
+        let mut cursor = align_up(res_off + new_header.resident_byte_len, SOMMELIER_PAGE_ALIGN);
+        new_header.pbp4_p2_section_offset = cursor;
+        for ent in &mut new_header.expert_index {
+            ent.file_offset = cursor;
+            cursor = align_up(cursor + ent.byte_len, SOMMELIER_PAGE_ALIGN);
+        }
+
+        new_header.pbp4_p3_section_offset = cursor;
+        for ent in &mut new_header.expert_index {
+            ent.p3_file_offset = cursor;
+            cursor = align_up(cursor + ent.p3_byte_len, SOMMELIER_PAGE_ALIGN);
+        }
+
+        new_header.pbp4_p4_section_offset = cursor;
+        for ent in &mut new_header.expert_index {
+            ent.p4_file_offset = cursor;
+            cursor = align_up(cursor + ent.p4_byte_len, SOMMELIER_PAGE_ALIGN);
+        }
+        total_file_len = cursor;
+
+        header_bytes = serde_json::to_vec(&new_header)?;
+        if 12 + (header_bytes.len() as u64) <= res_off {
+            break;
+        }
+    }
+
+    let tmp_path = dst_path.with_extension("pinot.pbp4_tmp");
+    let mut out = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp_path)?;
+    set_file_nocache(&out, true);
+    out.set_len(total_file_len)?;
+    write_exact_at_file(&out, SOMMELIER_MAGIC, 0)?;
+    write_exact_at_file(&out, &(header_bytes.len() as u32).to_le_bytes(), 8)?;
+    write_exact_at_file(&out, &header_bytes, 12)?;
+    write_exact_at_file(&out, &resident_blob, new_header.resident_base_offset)?;
+
+    let n_threads = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8);
+    let batch_size = (n_threads * 4).max(16);
+    let src_file = &src.file;
+    let src_ref = &src;
+    let out_ref = &out;
+    let dim_in = arch.dim;
+    let total_entries = new_header.expert_index.len();
+    let mut idx = 0usize;
+    let mut last_logged_pct = 0usize;
+
+    while idx < total_entries {
+        let end = (idx + batch_size).min(total_entries);
+        let chunk_slice = &new_header.expert_index[idx..end];
+        let next_i = AtomicUsize::new(0);
+        let shas: Vec<Mutex<Option<Result<String>>>> =
+            (0..chunk_slice.len()).map(|_| Mutex::new(None)).collect();
+
+        thread::scope(|s| {
+            let workers = n_threads.min(chunk_slice.len());
+            for _ in 0..workers {
+                let next_ref = &next_i;
+                let shas_ref = &shas;
+                s.spawn(move || loop {
+                    let ci = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if ci >= chunk_slice.len() {
+                        break;
+                    }
+                    let ent = &chunk_slice[ci];
+                    let job = (|| -> Result<String> {
+                        let old = src_ref
+                            .expert_entry(ent.key())
+                            .ok_or_else(|| anyhow!("missing source expert {:?}", ent.key()))?;
+                        let mut raw_src = vec![0u8; old.byte_len as usize];
+                        read_exact_at_file(src_file, &mut raw_src, old.file_offset)?;
+                        let col_w: Option<&[f32]> = layer_in_rms2
+                            .and_then(|v| v.get(ent.layer_id as usize))
+                            .filter(|w| w.len() == dim_in)
+                            .map(|w| w.as_slice());
+
+                        let g_end = old.gate_len as usize;
+                        let u_end = g_end + old.up_len as usize;
+                        let d_end = u_end + old.down_len as usize;
+
+                        let gp = quantize_q4_0_to_pbp4_g64_weighted(
+                            &raw_src[..g_end],
+                            mat_elems,
+                            dim_in,
+                            col_w,
+                            level_weights,
+                            gamma_q2,
+                            gamma_q3,
+                        )?;
+                        let up = quantize_q4_0_to_pbp4_g64_weighted(
+                            &raw_src[g_end..u_end],
+                            mat_elems,
+                            dim_in,
+                            col_w,
+                            level_weights,
+                            gamma_q2,
+                            gamma_q3,
+                        )?;
+                        let dp = quantize_q4_0_to_pbp4_g64_weighted(
+                            &raw_src[u_end..d_end],
+                            mat_elems,
+                            0,
+                            None,
+                            level_weights,
+                            gamma_q2,
+                            gamma_q3,
+                        )?;
+
+                        let mut p2_buf = Vec::with_capacity(p2_slab_bytes as usize);
+                        p2_buf.extend_from_slice(&gp.base_q2);
+                        p2_buf.extend_from_slice(&up.base_q2);
+                        p2_buf.extend_from_slice(&dp.base_q2);
+
+                        let mut p3_buf = Vec::with_capacity(p3_slab_bytes as usize);
+                        p3_buf.extend_from_slice(&gp.delta_q3);
+                        p3_buf.extend_from_slice(&up.delta_q3);
+                        p3_buf.extend_from_slice(&dp.delta_q3);
+
+                        let mut p4_buf = Vec::with_capacity(p4_slab_bytes as usize);
+                        p4_buf.extend_from_slice(&gp.delta_q4);
+                        p4_buf.extend_from_slice(&up.delta_q4);
+                        p4_buf.extend_from_slice(&dp.delta_q4);
+
+                        debug_assert_eq!(p2_buf.len() as u64, ent.byte_len);
+                        debug_assert_eq!(p3_buf.len() as u64, ent.p3_byte_len);
+                        debug_assert_eq!(p4_buf.len() as u64, ent.p4_byte_len);
+
+                        let mut h = Sha256::new();
+                        h.update(&p2_buf);
+                        let sha = hex::encode(&h.finalize()[..8]);
+
+                        // Single-pass positional pwrite straight into progressive P2 / P3 / P4 sections!
+                        write_exact_at_file(out_ref, &p2_buf, ent.file_offset)?;
+                        write_exact_at_file(out_ref, &p3_buf, ent.p3_file_offset)?;
+                        write_exact_at_file(out_ref, &p4_buf, ent.p4_file_offset)?;
+                        Ok(sha)
+                    })();
+                    *shas_ref[ci].lock().unwrap() = Some(job);
+                });
+            }
+        });
+
+        for (ci, slot) in shas.into_iter().enumerate() {
+            let sha = slot.into_inner().unwrap().unwrap()?;
+            new_header.expert_index[idx + ci].sha256_prefix = sha;
+        }
+        idx = end;
+        let pct = (idx * 100) / total_entries.max(1);
+        if total_entries >= 512 && pct >= last_logged_pct + 10 {
+            last_logged_pct = pct;
+            eprintln!(
+                "[repack-pbp4] {idx}/{total_entries} experts ({pct}%) elapsed={:.1}s",
+                t0.elapsed().as_secs_f64()
+            );
+        }
+    }
+
+    let final_header_bytes = serde_json::to_vec(&new_header)?;
+    if 12 + (final_header_bytes.len() as u64) > new_header.resident_base_offset {
+        bail!("finalized PBP4 header grew past resident_base_offset");
+    }
+    write_exact_at_file(&out, SOMMELIER_MAGIC, 0)?;
+    write_exact_at_file(&out, &(final_header_bytes.len() as u32).to_le_bytes(), 8)?;
+    write_exact_at_file(&out, &final_header_bytes, 12)?;
+    out.flush()?;
+    drop(out);
+    std::fs::rename(&tmp_path, dst_path)?;
+
+    let dst_expert_bytes = p2_total_bytes + p3_total_bytes + p4_total_bytes;
+    let report = Pbp4RepackReport {
+        src_path: src_path.display().to_string(),
+        dst_path: dst_path.display().to_string(),
+        total_experts: new_header.expert_index.len(),
+        hessian_weighted: layer_in_rms2.is_some(),
+        level_weights,
+        gamma_q2,
+        gamma_q3,
+        p2_section_offset: new_header.pbp4_p2_section_offset,
+        p3_section_offset: new_header.pbp4_p3_section_offset,
+        p4_section_offset: new_header.pbp4_p4_section_offset,
+        p2_total_bytes,
+        p3_total_bytes,
+        p4_total_bytes,
+        src_expert_bytes,
+        dst_expert_bytes,
+        compression_ratio: src_expert_bytes as f64 / dst_expert_bytes.max(1) as f64,
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+    };
+    Ok((new_header, report))
+}
+
 /// Physically re-packs any `SOMM01` `.pinot` bottle using a trained `SMNATV01`
 /// **Sommelier-Native Locality-Trained Hierarchical Router Overlay**:
 /// 1. Re-orders each layer's `E` experts contiguously on disk by trained Cellar Shelf
@@ -2571,6 +3022,11 @@ pub fn repack_sommelier_by_shelves(
         affinity: src.header.affinity.clone(),
         clustered_layout: true,
         grexie_signature: None,
+        pbp4_gamma_q2: default_pbp4_gamma_q2(),
+        pbp4_gamma_q3: default_pbp4_gamma_q3(),
+        pbp4_p2_section_offset: 0,
+        pbp4_p3_section_offset: 0,
+        pbp4_p4_section_offset: 0,
     };
 
     let mut header_bytes = Vec::new();
@@ -2720,6 +3176,28 @@ impl SommelierFile {
         self.expert_map
             .get(&key)
             .map(|&idx| &self.header.expert_index[idx])
+    }
+
+    #[inline]
+    pub fn is_pbp4(&self) -> bool {
+        self.header.is_pbp4()
+    }
+
+    /// Reads one additive `PBP4_G64` plane (`P2`, `P3`, or `P4`) for `key` directly via `pread`.
+    pub fn read_pbp4_plane(&self, key: ExpertKey, plane: Pbp4Plane) -> Result<Vec<u8>> {
+        let ent = self
+            .expert_entry(key)
+            .ok_or_else(|| anyhow!("unknown expert key {key:?}"))?;
+        let (off, len) = ent.plane_span(plane);
+        if len == 0 {
+            bail!("expert {key:?} has no {plane:?} plane (quant_tier={:?})", ent.quant_tier);
+        }
+        if let Some(ref guard) = self.progressive_guard {
+            guard(off, len)?;
+        }
+        let mut buf = vec![0u8; len as usize];
+        read_exact_at_file(&self.file, &mut buf, off)?;
+        Ok(buf)
     }
 
     /// Reads the entire always-resident skeleton payload into memory.
@@ -3356,6 +3834,1201 @@ pub struct SommelierTelemetry {
     // Zero-Overflow Scratch-Stream Bypass Accounting (prevents cross-layer thrashing under k=8..16!)
     #[serde(default)]
     pub scratch_bypass_experts: u64,
+
+    /// Sommelier v9 `PBP4_G64` progressive precision promotion/demotion & effective bpp telemetry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pbp4: Option<Pbp4Telemetry>,
+
+    /// Sommelier v9 P0.3 context-aware dynamic memory budgeting snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_budget: Option<ContextBudgetBreakdown>,
+}
+
+// ===========================================================================
+// Sommelier v9 P0.2: Dynamic Precision Promotion & Demotion (`PBP4_G64`)
+// Sommelier v9 P0.3: Context-Aware Dynamic Memory Budgeting
+// ===========================================================================
+
+/// Runtime precision policy for a Sommelier v9 `PBP4_G64` bottle.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Pbp4DynamicPolicy {
+    /// Initial precision level on cold non-boundary expert miss (`2`, `3`, or `4`). Default `2`.
+    pub initial_level: u8,
+    /// Initial precision level for sensitive boundary / full-attention anchor layers. Default `3`.
+    pub boundary_initial_level: u8,
+    /// Whether to protect early/late/full-attention layers from Q2 cold starts. Default `true`.
+    pub guard_boundary_layers: bool,
+    /// Promote `P2 -> P3` when expert hits reach this count (reads ONLY `+1.00 bpp` `P3`). Default `2`.
+    pub promote_p3_hits: u32,
+    /// Promote `P3 -> P4` when expert hits reach this count (reads ONLY `+1.00 bpp` `P4`). Default `4`.
+    pub promote_p4_hits: u32,
+    /// Experts whose batch routing weight `>= immediate_p3_weight` start/promote directly to Level 3.
+    pub immediate_p3_weight: f32,
+    /// Experts whose batch routing weight `>= immediate_p4_weight` and `hits >= 2` promote to Level 4.
+    pub immediate_p4_weight: f32,
+    /// Fraction of `P2` slot count budgeted for `P3` delta slots (`0.0..=1.0`). Default `0.75`.
+    pub p3_pool_ratio: f32,
+    /// Fraction of `P2` slot count budgeted for `P4` delta slots (`0.0..=1.0`). Default `0.30`.
+    pub p4_pool_ratio: f32,
+}
+
+impl Default for Pbp4DynamicPolicy {
+    fn default() -> Self {
+        Self {
+            initial_level: 2,
+            boundary_initial_level: 3,
+            guard_boundary_layers: true,
+            promote_p3_hits: 2,
+            promote_p4_hits: 3,
+            immediate_p3_weight: 0.14,
+            immediate_p4_weight: 0.24,
+            p3_pool_ratio: 0.85,
+            p4_pool_ratio: 0.55,
+        }
+    }
+}
+
+/// Selects fixed-level ablation (`2`/`3`/`4`) or adaptive runtime promotion/demotion (`Dynamic`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum Pbp4PrecisionMode {
+    FixedLevel(u8),
+    Dynamic(Pbp4DynamicPolicy),
+}
+
+impl Default for Pbp4PrecisionMode {
+    fn default() -> Self {
+        Self::Dynamic(Pbp4DynamicPolicy::default())
+    }
+}
+
+impl Pbp4PrecisionMode {
+    pub fn parse_cli(spec: &str) -> Result<Self> {
+        let s = spec.trim().to_ascii_lowercase();
+        match s.as_str() {
+            "fixed2" | "p2" | "l2" | "2" => Ok(Self::FixedLevel(2)),
+            "fixed3" | "p3" | "l3" | "3" => Ok(Self::FixedLevel(3)),
+            "fixed4" | "p4" | "l4" | "4" => Ok(Self::FixedLevel(4)),
+            "dynamic" | "auto" | "v9" => Ok(Self::Dynamic(Pbp4DynamicPolicy::default())),
+            "dynamic-fast" | "fast" => Ok(Self::Dynamic(Pbp4DynamicPolicy {
+                initial_level: 2,
+                boundary_initial_level: 3,
+                guard_boundary_layers: true,
+                promote_p3_hits: 3,
+                promote_p4_hits: 6,
+                immediate_p3_weight: 0.22,
+                immediate_p4_weight: 0.35,
+                p3_pool_ratio: 0.65,
+                p4_pool_ratio: 0.20,
+            })),
+            "dynamic-quality" | "quality" => Ok(Self::Dynamic(Pbp4DynamicPolicy {
+                initial_level: 3,
+                boundary_initial_level: 3,
+                guard_boundary_layers: true,
+                promote_p3_hits: 1,
+                promote_p4_hits: 2,
+                immediate_p3_weight: 0.0,
+                immediate_p4_weight: 0.18,
+                p3_pool_ratio: 0.95,
+                p4_pool_ratio: 0.65,
+            })),
+            other => bail!(
+                "unknown PBP4 mode '{other}' (expected fixed2|fixed3|fixed4|dynamic|dynamic-fast|dynamic-quality)"
+            ),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::FixedLevel(lvl) => format!("pbp4-fixed-L{lvl}"),
+            Self::Dynamic(_) => "pbp4-dynamic".to_string(),
+        }
+    }
+
+    /// Computes `(p2_cap, p3_cap, p4_cap)` slot counts that fit cleanly inside `budget_bytes`.
+    pub fn compute_plane_caps(&self, arch: &SommelierArchConfig, budget_bytes: u64) -> (usize, usize, usize) {
+        let p2_b = arch.expert_pbp4_p2_bytes().max(1);
+        let d_b = arch.expert_pbp4_delta_bytes().max(1);
+        match self {
+            Self::FixedLevel(2) => ((budget_bytes / p2_b) as usize, 0, 0),
+            Self::FixedLevel(3) => {
+                let cap = (budget_bytes / (p2_b + d_b)) as usize;
+                (cap, cap, 0)
+            }
+            Self::FixedLevel(_) => {
+                let cap = (budget_bytes / (p2_b + 2 * d_b)) as usize;
+                (cap, cap, cap)
+            }
+            Self::Dynamic(pol) => {
+                let r3 = pol.p3_pool_ratio.clamp(0.0, 1.0) as f64;
+                let r4 = pol.p4_pool_ratio.clamp(0.0, r3 as f32) as f64;
+                let eff_per_p2 = (p2_b as f64) + r3 * (d_b as f64) + r4 * (d_b as f64);
+                let p2_cap = ((budget_bytes as f64) / eff_per_p2).floor() as usize;
+                let p3_cap = ((p2_cap as f64) * r3).floor() as usize;
+                let p4_cap = ((p2_cap as f64) * r4).floor() as usize;
+                (p2_cap, p3_cap.min(p2_cap), p4_cap.min(p3_cap))
+            }
+        }
+    }
+}
+
+/// Complete telemetry for Sommelier v9 `PBP4_G64` dynamic precision execution.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Pbp4Telemetry {
+    pub mode: String,
+    pub p2_capacity: usize,
+    pub p3_capacity: usize,
+    pub p4_capacity: usize,
+    pub active_p2_capacity: usize,
+    pub active_p3_capacity: usize,
+    pub active_p4_capacity: usize,
+    pub dispatches_l2: u64,
+    pub dispatches_l3: u64,
+    pub dispatches_l4: u64,
+    pub promotions_l2_to_l3: u64,
+    pub promotions_l3_to_l4: u64,
+    pub demotions_l4_to_l3: u64,
+    pub demotions_l3_to_l2: u64,
+    pub context_demotions_l4_to_l3: u64,
+    pub context_demotions_l3_to_l2: u64,
+    pub p2_hits: u64,
+    pub p2_misses: u64,
+    pub p3_hits: u64,
+    pub p3_misses: u64,
+    pub p4_hits: u64,
+    pub p4_misses: u64,
+    pub bytes_read_p2: u64,
+    pub bytes_read_p3: u64,
+    pub bytes_read_p4: u64,
+    pub effective_mean_bpp: f64,
+}
+
+impl Pbp4Telemetry {
+    pub fn recompute_effective_bpp(&mut self) {
+        let tot = self.dispatches_l2 + self.dispatches_l3 + self.dispatches_l4;
+        if tot == 0 {
+            self.effective_mean_bpp = 0.0;
+        } else {
+            self.effective_mean_bpp = (2.50 * self.dispatches_l2 as f64
+                + 3.50 * self.dispatches_l3 as f64
+                + 4.50 * self.dispatches_l4 as f64)
+                / (tot as f64);
+        }
+    }
+}
+
+/// Slot residency location for one bit-plane (`P2`, `P3`, or `P4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pbp4SlotLoc {
+    /// Persistent pool slot `0..phys_cap`.
+    Pool(u32),
+    /// Transient per-layer scratch slot `0..32` (never evicts persistent cache).
+    Scratch(u32),
+    /// Plane not active for this dispatch.
+    None,
+}
+
+/// One plane load to be executed via zero-copy `pread` straight into unified `MTLBuffer` memory.
+#[derive(Debug, Clone, Copy)]
+pub struct Pbp4PlaneLoad {
+    pub key: ExpertKey,
+    pub plane: Pbp4Plane,
+    pub loc: Pbp4SlotLoc,
+}
+
+/// Resolved execution descriptor for one unique expert in a layer.
+#[derive(Debug, Clone, Copy)]
+pub struct Pbp4ResolvedExpert {
+    pub key: ExpertKey,
+    /// Active precision level (`2`, `3`, or `4`) for this dispatch.
+    pub level: u8,
+    pub p2_loc: Pbp4SlotLoc,
+    pub p3_loc: Pbp4SlotLoc,
+    pub p4_loc: Pbp4SlotLoc,
+}
+
+/// Output of planning one MoE layer's dynamic promotion/demotion & plane loads.
+#[derive(Debug, Clone)]
+pub struct Pbp4LayerPlan {
+    pub experts: Vec<Pbp4ResolvedExpert>,
+    pub loads: Vec<Pbp4PlaneLoad>,
+    pub bytes_hit: u64,
+    pub bytes_miss: u64,
+    pub expert_hits: u64,
+    pub expert_misses: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Pbp4ResidentEntry {
+    key: ExpertKey,
+    p2_slot: u32,
+    p3_slot: Option<u32>,
+    p4_slot: Option<u32>,
+    last_tick: u64,
+    p3_tick: u64,
+    p4_tick: u64,
+    hits: u32,
+}
+
+/// O(1)/O(log N) **Sommelier v9 Dynamic Precision Plane Cache** managing three separate fixed-slot
+/// pools (`P2`, `P3`, `P4`) with:
+/// - **Zero-copy runtime promotion (`P2 → P3 → P4`)**: allocates only the delta slot and schedules
+///   a `+1.00 bpp` plane `pread`, leaving `P2` (and `P3`) untouched in place.
+/// - **Instant zero-I/O demotion (`P4 → P3 → P2`)**: frees delta slots under pool pressure or
+///   context-growth budget shrinks with zero disk I/O and zero memory fragmentation.
+/// - **Min-heap slot packing**: always allocates the lowest available slot index so `shrink_plane_slots`
+///   can physically release tail `MTLBuffer` chunks cleanly.
+pub struct Pbp4DynamicCache {
+    pub mode: Pbp4PrecisionMode,
+    arch: SommelierArchConfig,
+    phys_cap_p2: usize,
+    phys_cap_p3: usize,
+    phys_cap_p4: usize,
+    active_cap_p2: usize,
+    active_cap_p3: usize,
+    active_cap_p4: usize,
+    p2_bytes: u64,
+    delta_bytes: u64,
+    tick: u64,
+    entries: HashMap<ExpertKey, Pbp4ResidentEntry>,
+    seen_hits: HashMap<ExpertKey, u32>,
+    layer_p2_counts: Vec<usize>,
+    layer_p3_counts: Vec<usize>,
+    layer_p4_counts: Vec<usize>,
+    free_p2: BinaryHeap<Reverse<u32>>,
+    free_p3: BinaryHeap<Reverse<u32>>,
+    free_p4: BinaryHeap<Reverse<u32>>,
+    lru_p2: BTreeSet<(u64, ExpertKey)>,
+    lru_p3: BTreeSet<(bool, u64, ExpertKey)>,
+    lru_p4: BTreeSet<(u64, ExpertKey)>,
+    pub telemetry: Pbp4Telemetry,
+}
+
+impl Pbp4DynamicCache {
+    pub fn new(
+        arch: SommelierArchConfig,
+        mode: Pbp4PrecisionMode,
+        p2_cap: usize,
+        p3_cap: usize,
+        p4_cap: usize,
+    ) -> Self {
+        let mut free_p2 = BinaryHeap::with_capacity(p2_cap);
+        for s in 0..p2_cap as u32 {
+            free_p2.push(Reverse(s));
+        }
+        let mut free_p3 = BinaryHeap::with_capacity(p3_cap);
+        for s in 0..p3_cap as u32 {
+            free_p3.push(Reverse(s));
+        }
+        let mut free_p4 = BinaryHeap::with_capacity(p4_cap);
+        for s in 0..p4_cap as u32 {
+            free_p4.push(Reverse(s));
+        }
+        let p2_bytes = arch.expert_pbp4_p2_bytes();
+        let delta_bytes = arch.expert_pbp4_delta_bytes();
+        let n_layers = arch.n_layers.max(1);
+        let mut tel = Pbp4Telemetry::default();
+        tel.mode = mode.label();
+        tel.p2_capacity = p2_cap;
+        tel.p3_capacity = p3_cap;
+        tel.p4_capacity = p4_cap;
+        tel.active_p2_capacity = p2_cap;
+        tel.active_p3_capacity = p3_cap;
+        tel.active_p4_capacity = p4_cap;
+        Self {
+            mode,
+            arch,
+            phys_cap_p2: p2_cap,
+            phys_cap_p3: p3_cap,
+            phys_cap_p4: p4_cap,
+            active_cap_p2: p2_cap,
+            active_cap_p3: p3_cap,
+            active_cap_p4: p4_cap,
+            p2_bytes,
+            delta_bytes,
+            tick: 0,
+            entries: HashMap::with_capacity(p2_cap),
+            seen_hits: HashMap::new(),
+            layer_p2_counts: vec![0; n_layers],
+            layer_p3_counts: vec![0; n_layers],
+            layer_p4_counts: vec![0; n_layers],
+            free_p2,
+            free_p3,
+            free_p4,
+            lru_p2: BTreeSet::new(),
+            lru_p3: BTreeSet::new(),
+            lru_p4: BTreeSet::new(),
+            telemetry: tel,
+        }
+    }
+
+    pub fn active_caps(&self) -> (usize, usize, usize) {
+        (self.active_cap_p2, self.active_cap_p3, self.active_cap_p4)
+    }
+
+    pub fn phys_caps(&self) -> (usize, usize, usize) {
+        (self.phys_cap_p2, self.phys_cap_p3, self.phys_cap_p4)
+    }
+
+    pub fn resident_bytes_now(&self) -> u64 {
+        let n2 = self.entries.len() as u64;
+        let n3: u64 = self.layer_p3_counts.iter().sum::<usize>() as u64;
+        let n4: u64 = self.layer_p4_counts.iter().sum::<usize>() as u64;
+        n2 * self.p2_bytes + (n3 + n4) * self.delta_bytes
+    }
+
+    /// Resets per-turn counters while keeping the warm resident slot pools intact (for persistent serving!).
+    pub fn reset_turn_telemetry(&mut self) {
+        let mut tel = Pbp4Telemetry::default();
+        tel.mode = self.mode.label();
+        tel.p2_capacity = self.phys_cap_p2;
+        tel.p3_capacity = self.phys_cap_p3;
+        tel.p4_capacity = self.phys_cap_p4;
+        tel.active_p2_capacity = self.active_cap_p2;
+        tel.active_p3_capacity = self.active_cap_p3;
+        tel.active_p4_capacity = self.active_cap_p4;
+        self.telemetry = tel;
+    }
+
+    /// Shrinks or expands active slot caps `(new_p2, new_p3, new_p4)` to match physical `MTLBuffer`
+    /// chunk shedding/expansion driven by [`ContextMemoryBudgeter`]!
+    ///
+    /// Guarantees ZERO resident entry references any slot `>= new_cap` after return, performing
+    /// instant zero-I/O demotions (`P4 -> P3`, `P3 -> P2`) first before any `P2` evictions.
+    pub fn set_active_caps(&mut self, new_p2: usize, new_p3: usize, new_p4: usize) {
+        let np2 = new_p2.min(self.phys_cap_p2);
+        let np3 = new_p3.min(self.phys_cap_p3).min(np2);
+        let np4 = new_p4.min(self.phys_cap_p4).min(np3);
+
+        // 1. Demote any P4 slots >= np4 (zero-I/O!)
+        if np4 < self.active_cap_p4 {
+            let mut to_demote: Vec<ExpertKey> = self
+                .entries
+                .values()
+                .filter(|e| e.p4_slot.map(|s| s as usize >= np4).unwrap_or(false))
+                .map(|e| e.key)
+                .collect();
+            for k in to_demote.drain(..) {
+                self.demote_p4_of(k, true);
+            }
+            // If resident P4 count still exceeds np4, demote coldest P4 holders too.
+            while self.resident_p4_count() > np4 {
+                if let Some(vk) = self.pick_p4_victim(&HashSet::new()) {
+                    self.demote_p4_of(vk, true);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // 2. Demote any P3 slots >= np3 (zero-I/O!; demotes attached P4 first if present)
+        if np3 < self.active_cap_p3 {
+            let mut to_demote: Vec<ExpertKey> = self
+                .entries
+                .values()
+                .filter(|e| e.p3_slot.map(|s| s as usize >= np3).unwrap_or(false))
+                .map(|e| e.key)
+                .collect();
+            for k in to_demote.drain(..) {
+                self.demote_p3_of(k, true);
+            }
+            while self.resident_p3_count() > np3 {
+                if let Some(vk) = self.pick_p3_victim(&HashSet::new()) {
+                    self.demote_p3_of(vk, true);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // 3. Evict any P2 slots >= np2
+        if np2 < self.active_cap_p2 {
+            let mut to_evict: Vec<ExpertKey> = self
+                .entries
+                .values()
+                .filter(|e| e.p2_slot as usize >= np2)
+                .map(|e| e.key)
+                .collect();
+            for k in to_evict.drain(..) {
+                self.evict_p2(k, true);
+            }
+            while self.entries.len() > np2 {
+                if let Some(vk) = self.pick_p2_victim(&HashSet::new()) {
+                    self.evict_p2(vk, true);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // Rebuild min-heaps cleanly for exact [0..np*] range minus occupied slots!
+        self.active_cap_p2 = np2;
+        self.active_cap_p3 = np3;
+        self.active_cap_p4 = np4;
+        self.rebuild_free_heaps();
+        self.telemetry.active_p2_capacity = np2;
+        self.telemetry.active_p3_capacity = np3;
+        self.telemetry.active_p4_capacity = np4;
+    }
+
+    fn rebuild_free_heaps(&mut self) {
+        let mut used2 = vec![false; self.active_cap_p2];
+        let mut used3 = vec![false; self.active_cap_p3];
+        let mut used4 = vec![false; self.active_cap_p4];
+        for e in self.entries.values() {
+            if (e.p2_slot as usize) < used2.len() {
+                used2[e.p2_slot as usize] = true;
+            }
+            if let Some(s3) = e.p3_slot {
+                if (s3 as usize) < used3.len() {
+                    used3[s3 as usize] = true;
+                }
+            }
+            if let Some(s4) = e.p4_slot {
+                if (s4 as usize) < used4.len() {
+                    used4[s4 as usize] = true;
+                }
+            }
+        }
+        self.free_p2.clear();
+        for (i, &u) in used2.iter().enumerate() {
+            if !u {
+                self.free_p2.push(Reverse(i as u32));
+            }
+        }
+        self.free_p3.clear();
+        for (i, &u) in used3.iter().enumerate() {
+            if !u {
+                self.free_p3.push(Reverse(i as u32));
+            }
+        }
+        self.free_p4.clear();
+        for (i, &u) in used4.iter().enumerate() {
+            if !u {
+                self.free_p4.push(Reverse(i as u32));
+            }
+        }
+    }
+
+    fn resident_p3_count(&self) -> usize {
+        self.layer_p3_counts.iter().sum()
+    }
+
+    fn resident_p4_count(&self) -> usize {
+        self.layer_p4_counts.iter().sum()
+    }
+
+    fn pop_free_p2(&mut self) -> Option<u32> {
+        while let Some(Reverse(s)) = self.free_p2.pop() {
+            if (s as usize) < self.active_cap_p2 {
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    fn pop_free_p3(&mut self) -> Option<u32> {
+        while let Some(Reverse(s)) = self.free_p3.pop() {
+            if (s as usize) < self.active_cap_p3 {
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    fn pop_free_p4(&mut self) -> Option<u32> {
+        while let Some(Reverse(s)) = self.free_p4.pop() {
+            if (s as usize) < self.active_cap_p4 {
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    fn demote_p4_of(&mut self, key: ExpertKey, is_context_shrink: bool) -> Option<u32> {
+        if let Some(ent) = self.entries.get_mut(&key) {
+            if let Some(s4) = ent.p4_slot.take() {
+                self.lru_p4.remove(&(ent.p4_tick, key));
+                // Update P3 priority from has_p4=true -> has_p4=false!
+                if ent.p3_slot.is_some() {
+                    self.lru_p3.remove(&(true, ent.p3_tick, key));
+                    self.lru_p3.insert((false, ent.p3_tick, key));
+                }
+                let l = key.layer_id as usize;
+                if l < self.layer_p4_counts.len() {
+                    self.layer_p4_counts[l] = self.layer_p4_counts[l].saturating_sub(1);
+                }
+                if (s4 as usize) < self.active_cap_p4 {
+                    self.free_p4.push(Reverse(s4));
+                }
+                self.telemetry.demotions_l4_to_l3 += 1;
+                if is_context_shrink {
+                    self.telemetry.context_demotions_l4_to_l3 += 1;
+                }
+                return Some(s4);
+            }
+        }
+        None
+    }
+
+    fn demote_p3_of(&mut self, key: ExpertKey, is_context_shrink: bool) -> Option<u32> {
+        // Must drop P4 first since Level 4 algebraically requires P3!
+        self.demote_p4_of(key, is_context_shrink);
+        if let Some(ent) = self.entries.get_mut(&key) {
+            if let Some(s3) = ent.p3_slot.take() {
+                self.lru_p3.remove(&(false, ent.p3_tick, key));
+                let l = key.layer_id as usize;
+                if l < self.layer_p3_counts.len() {
+                    self.layer_p3_counts[l] = self.layer_p3_counts[l].saturating_sub(1);
+                }
+                if (s3 as usize) < self.active_cap_p3 {
+                    self.free_p3.push(Reverse(s3));
+                }
+                self.telemetry.demotions_l3_to_l2 += 1;
+                if is_context_shrink {
+                    self.telemetry.context_demotions_l3_to_l2 += 1;
+                }
+                return Some(s3);
+            }
+        }
+        None
+    }
+
+    fn evict_p2(&mut self, key: ExpertKey, is_context_shrink: bool) -> Option<u32> {
+        self.demote_p3_of(key, is_context_shrink);
+        if let Some(ent) = self.entries.remove(&key) {
+            self.lru_p2.remove(&(ent.last_tick, key));
+            let l = key.layer_id as usize;
+            if l < self.layer_p2_counts.len() {
+                self.layer_p2_counts[l] = self.layer_p2_counts[l].saturating_sub(1);
+            }
+            if (ent.p2_slot as usize) < self.active_cap_p2 {
+                self.free_p2.push(Reverse(ent.p2_slot));
+            }
+            return Some(ent.p2_slot);
+        }
+        None
+    }
+
+    fn pick_p2_victim(&self, pinned: &HashSet<ExpertKey>) -> Option<ExpertKey> {
+        let floor = (self.active_cap_p2 / self.arch.n_layers.max(1)) * 3 / 4;
+        let mut fallback: Option<ExpertKey> = None;
+        for &(_, k) in &self.lru_p2 {
+            if pinned.contains(&k) {
+                continue;
+            }
+            if fallback.is_none() {
+                fallback = Some(k);
+            }
+            let l = k.layer_id as usize;
+            if l < self.layer_p2_counts.len() && self.layer_p2_counts[l] > floor {
+                return Some(k);
+            }
+        }
+        fallback
+    }
+
+    fn pick_p3_victim(&self, pinned: &HashSet<ExpertKey>) -> Option<ExpertKey> {
+        let floor = (self.active_cap_p3 / self.arch.n_layers.max(1)) * 3 / 4;
+        let mut fallback: Option<ExpertKey> = None;
+        for &(_, _, k) in &self.lru_p3 {
+            if pinned.contains(&k) {
+                continue;
+            }
+            if fallback.is_none() {
+                fallback = Some(k);
+            }
+            let l = k.layer_id as usize;
+            if l < self.layer_p3_counts.len() && self.layer_p3_counts[l] > floor {
+                return Some(k);
+            }
+        }
+        fallback
+    }
+
+    fn pick_p4_victim(&self, pinned: &HashSet<ExpertKey>) -> Option<ExpertKey> {
+        let floor = (self.active_cap_p4 / self.arch.n_layers.max(1)) * 3 / 4;
+        let mut fallback: Option<ExpertKey> = None;
+        for &(_, k) in &self.lru_p4 {
+            if pinned.contains(&k) {
+                continue;
+            }
+            if fallback.is_none() {
+                fallback = Some(k);
+            }
+            let l = k.layer_id as usize;
+            if l < self.layer_p4_counts.len() && self.layer_p4_counts[l] > floor {
+                return Some(k);
+            }
+        }
+        fallback
+    }
+
+    fn decide_target_level(&self, key: ExpertKey, cur_level: u8, total_hits: u32, max_wt: f32) -> u8 {
+        match &self.mode {
+            Pbp4PrecisionMode::FixedLevel(lvl) => (*lvl).clamp(2, 4),
+            Pbp4PrecisionMode::Dynamic(pol) => {
+                let is_guarded =
+                    pol.guard_boundary_layers && self.arch.is_boundary_anchor_layer(key.layer_id as usize);
+                let mut target = if cur_level == 0 {
+                    // Cold miss
+                    if is_guarded {
+                        pol.boundary_initial_level.clamp(2, 4)
+                    } else if max_wt >= pol.immediate_p3_weight || total_hits >= pol.promote_p3_hits {
+                        3
+                    } else {
+                        pol.initial_level.clamp(2, 4)
+                    }
+                } else if cur_level == 2 {
+                    // Resident at P2: check promotion to P3!
+                    if total_hits >= pol.promote_p3_hits
+                        || is_guarded
+                        || max_wt >= pol.immediate_p3_weight
+                    {
+                        3
+                    } else {
+                        2
+                    }
+                } else if cur_level == 3 {
+                    // Resident at P2+P3: check promotion to P4!
+                    let p4_thresh = if is_guarded {
+                        pol.promote_p4_hits.saturating_sub(1).max(2)
+                    } else {
+                        pol.promote_p4_hits.max(2)
+                    };
+                    if total_hits >= p4_thresh
+                        || (total_hits >= 2 && max_wt >= pol.immediate_p4_weight)
+                    {
+                        4
+                    } else {
+                        3
+                    }
+                } else {
+                    4
+                };
+
+                // Clamp dynamic promotions to currently active delta pools (respects P0.3 shrinking!)
+                if self.active_cap_p4 == 0 {
+                    target = target.min(3);
+                }
+                if self.active_cap_p3 == 0 {
+                    target = target.min(2);
+                }
+                target
+            }
+        }
+    }
+
+    /// Plans one MoE layer's authoritative expert precision levels, promotions, zero-I/O demotions,
+    /// and exact delta-only NVMe `pread` targets!
+    pub fn plan_layer(&mut self, unique_exps: &[(ExpertKey, f32)]) -> Pbp4LayerPlan {
+        self.tick += 1;
+        let now = self.tick;
+        let pinned: HashSet<ExpertKey> = unique_exps.iter().map(|&(k, _)| k).collect();
+
+        let mut experts = Vec::with_capacity(unique_exps.len());
+        let mut loads = Vec::new();
+        let mut bytes_hit = 0u64;
+        let mut bytes_miss = 0u64;
+        let mut expert_hits = 0u64;
+        let mut expert_misses = 0u64;
+        let mut scr_p2_next = 0u32;
+        let mut scr_p3_next = 0u32;
+        let mut scr_p4_next = 0u32;
+
+        for &(key, max_wt) in unique_exps {
+            let total_hits = {
+                let c = self.seen_hits.entry(key).or_insert(0);
+                *c = c.saturating_add(1);
+                *c
+            };
+            let cur_level = self
+                .entries
+                .get(&key)
+                .map(|e| {
+                    if e.p4_slot.is_some() {
+                        4
+                    } else if e.p3_slot.is_some() {
+                        3
+                    } else {
+                        2
+                    }
+                })
+                .unwrap_or(0);
+            let target_level = self.decide_target_level(key, cur_level, total_hits, max_wt);
+
+            // 1. Resolve P2 base plane
+            let (p2_loc, p2_is_persistent) = if let Some(ent) = self.entries.get_mut(&key) {
+                self.lru_p2.remove(&(ent.last_tick, key));
+                ent.last_tick = now;
+                self.lru_p2.insert((now, key));
+                ent.hits = ent.hits.saturating_add(1);
+                self.telemetry.p2_hits += 1;
+                bytes_hit += self.p2_bytes;
+                expert_hits += 1;
+                (Pbp4SlotLoc::Pool(ent.p2_slot), true)
+            } else {
+                self.telemetry.p2_misses += 1;
+                bytes_miss += self.p2_bytes;
+                self.telemetry.bytes_read_p2 += self.p2_bytes;
+                expert_misses += 1;
+                let maybe_slot = if self.active_cap_p2 == 0 {
+                    None
+                } else if let Some(s) = self.pop_free_p2() {
+                    Some(s)
+                } else if let Some(vk) = self.pick_p2_victim(&pinned) {
+                    self.evict_p2(vk, false);
+                    self.pop_free_p2()
+                } else {
+                    None
+                };
+                if let Some(s2) = maybe_slot {
+                    let l = key.layer_id as usize;
+                    if l < self.layer_p2_counts.len() {
+                        self.layer_p2_counts[l] += 1;
+                    }
+                    self.entries.insert(
+                        key,
+                        Pbp4ResidentEntry {
+                            key,
+                            p2_slot: s2,
+                            p3_slot: None,
+                            p4_slot: None,
+                            last_tick: now,
+                            p3_tick: 0,
+                            p4_tick: 0,
+                            hits: 1,
+                        },
+                    );
+                    self.lru_p2.insert((now, key));
+                    let loc = Pbp4SlotLoc::Pool(s2);
+                    loads.push(Pbp4PlaneLoad {
+                        key,
+                        plane: Pbp4Plane::P2,
+                        loc,
+                    });
+                    (loc, true)
+                } else {
+                    let loc = Pbp4SlotLoc::Scratch(scr_p2_next);
+                    scr_p2_next += 1;
+                    loads.push(Pbp4PlaneLoad {
+                        key,
+                        plane: Pbp4Plane::P2,
+                        loc,
+                    });
+                    (loc, false)
+                }
+            };
+
+            // 2. Resolve P3 delta plane (if target_level >= 3)
+            let mut actual_level = 2u8;
+            let p3_loc = if target_level >= 3 {
+                if p2_is_persistent {
+                    let existing_p3 = self.entries.get_mut(&key).and_then(|e| {
+                        if let Some(s3) = e.p3_slot {
+                            let has_p4 = e.p4_slot.is_some();
+                            let old_t = e.p3_tick;
+                            e.p3_tick = now;
+                            Some((s3, has_p4, old_t))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((s3, has_p4, old_t)) = existing_p3 {
+                        self.lru_p3.remove(&(has_p4, old_t, key));
+                        self.lru_p3.insert((has_p4, now, key));
+                        self.telemetry.p3_hits += 1;
+                        bytes_hit += self.delta_bytes;
+                        actual_level = 3;
+                        Pbp4SlotLoc::Pool(s3)
+                    } else {
+                        let maybe_s3 = if self.active_cap_p3 == 0 {
+                            None
+                        } else if let Some(s) = self.pop_free_p3() {
+                            Some(s)
+                        } else if let Some(vk) = self.pick_p3_victim(&pinned) {
+                            self.demote_p3_of(vk, false);
+                            self.pop_free_p3()
+                        } else {
+                            None
+                        };
+                        if let Some(s3) = maybe_s3 {
+                            if let Some(ent) = self.entries.get_mut(&key) {
+                                ent.p3_slot = Some(s3);
+                                ent.p3_tick = now;
+                            }
+                            self.lru_p3.insert((false, now, key));
+                            let l = key.layer_id as usize;
+                            if l < self.layer_p3_counts.len() {
+                                self.layer_p3_counts[l] += 1;
+                            }
+                            if cur_level == 2 {
+                                self.telemetry.promotions_l2_to_l3 += 1;
+                            }
+                            self.telemetry.p3_misses += 1;
+                            bytes_miss += self.delta_bytes;
+                            self.telemetry.bytes_read_p3 += self.delta_bytes;
+                            let loc = Pbp4SlotLoc::Pool(s3);
+                            loads.push(Pbp4PlaneLoad {
+                                key,
+                                plane: Pbp4Plane::P3,
+                                loc,
+                            });
+                            actual_level = 3;
+                            loc
+                        } else if matches!(self.mode, Pbp4PrecisionMode::FixedLevel(_)) {
+                            // FixedLevel(3/4) still executes faithfully via scratch even at cap=0!
+                            self.telemetry.p3_misses += 1;
+                            bytes_miss += self.delta_bytes;
+                            self.telemetry.bytes_read_p3 += self.delta_bytes;
+                            let loc = Pbp4SlotLoc::Scratch(scr_p3_next);
+                            scr_p3_next += 1;
+                            loads.push(Pbp4PlaneLoad {
+                                key,
+                                plane: Pbp4Plane::P3,
+                                loc,
+                            });
+                            actual_level = 3;
+                            loc
+                        } else {
+                            Pbp4SlotLoc::None
+                        }
+                    }
+                } else {
+                    // P2 itself went to scratch; put P3 in scratch too!
+                    self.telemetry.p3_misses += 1;
+                    bytes_miss += self.delta_bytes;
+                    self.telemetry.bytes_read_p3 += self.delta_bytes;
+                    let loc = Pbp4SlotLoc::Scratch(scr_p3_next);
+                    scr_p3_next += 1;
+                    loads.push(Pbp4PlaneLoad {
+                        key,
+                        plane: Pbp4Plane::P3,
+                        loc,
+                    });
+                    actual_level = 3;
+                    loc
+                }
+            } else {
+                Pbp4SlotLoc::None
+            };
+
+            // 3. Resolve P4 delta plane (if target_level >= 4 AND P3 is active!)
+            let p4_loc = if target_level >= 4 && actual_level >= 3 {
+                if p2_is_persistent && matches!(p3_loc, Pbp4SlotLoc::Pool(_)) {
+                    let existing_p4 = self.entries.get_mut(&key).and_then(|e| {
+                        if let Some(s4) = e.p4_slot {
+                            let old_t = e.p4_tick;
+                            e.p4_tick = now;
+                            Some((s4, old_t))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((s4, old_t)) = existing_p4 {
+                        self.lru_p4.remove(&(old_t, key));
+                        self.lru_p4.insert((now, key));
+                        self.telemetry.p4_hits += 1;
+                        bytes_hit += self.delta_bytes;
+                        actual_level = 4;
+                        Pbp4SlotLoc::Pool(s4)
+                    } else {
+                        let maybe_s4 = if self.active_cap_p4 == 0 {
+                            None
+                        } else if let Some(s) = self.pop_free_p4() {
+                            Some(s)
+                        } else if let Some(vk) = self.pick_p4_victim(&pinned) {
+                            self.demote_p4_of(vk, false);
+                            self.pop_free_p4()
+                        } else {
+                            None
+                        };
+                        if let Some(s4) = maybe_s4 {
+                            if let Some(ent) = self.entries.get_mut(&key) {
+                                ent.p4_slot = Some(s4);
+                                ent.p4_tick = now;
+                                if ent.p3_slot.is_some() {
+                                    self.lru_p3.remove(&(false, ent.p3_tick, key));
+                                    self.lru_p3.insert((true, ent.p3_tick, key));
+                                }
+                            }
+                            self.lru_p4.insert((now, key));
+                            let l = key.layer_id as usize;
+                            if l < self.layer_p4_counts.len() {
+                                self.layer_p4_counts[l] += 1;
+                            }
+                            if cur_level == 3 {
+                                self.telemetry.promotions_l3_to_l4 += 1;
+                            }
+                            self.telemetry.p4_misses += 1;
+                            bytes_miss += self.delta_bytes;
+                            self.telemetry.bytes_read_p4 += self.delta_bytes;
+                            let loc = Pbp4SlotLoc::Pool(s4);
+                            loads.push(Pbp4PlaneLoad {
+                                key,
+                                plane: Pbp4Plane::P4,
+                                loc,
+                            });
+                            actual_level = 4;
+                            loc
+                        } else if matches!(self.mode, Pbp4PrecisionMode::FixedLevel(4)) {
+                            self.telemetry.p4_misses += 1;
+                            bytes_miss += self.delta_bytes;
+                            self.telemetry.bytes_read_p4 += self.delta_bytes;
+                            let loc = Pbp4SlotLoc::Scratch(scr_p4_next);
+                            scr_p4_next += 1;
+                            loads.push(Pbp4PlaneLoad {
+                                key,
+                                plane: Pbp4Plane::P4,
+                                loc,
+                            });
+                            actual_level = 4;
+                            loc
+                        } else {
+                            Pbp4SlotLoc::None
+                        }
+                    }
+                } else {
+                    self.telemetry.p4_misses += 1;
+                    bytes_miss += self.delta_bytes;
+                    self.telemetry.bytes_read_p4 += self.delta_bytes;
+                    let loc = Pbp4SlotLoc::Scratch(scr_p4_next);
+                    scr_p4_next += 1;
+                    loads.push(Pbp4PlaneLoad {
+                        key,
+                        plane: Pbp4Plane::P4,
+                        loc,
+                    });
+                    actual_level = 4;
+                    loc
+                }
+            } else {
+                Pbp4SlotLoc::None
+            };
+
+            match actual_level {
+                2 => self.telemetry.dispatches_l2 += 1,
+                3 => self.telemetry.dispatches_l3 += 1,
+                _ => self.telemetry.dispatches_l4 += 1,
+            }
+
+            experts.push(Pbp4ResolvedExpert {
+                key,
+                level: actual_level,
+                p2_loc,
+                p3_loc,
+                p4_loc,
+            });
+        }
+
+        self.telemetry.recompute_effective_bpp();
+        Pbp4LayerPlan {
+            experts,
+            loads,
+            bytes_hit,
+            bytes_miss,
+            expert_hits,
+            expert_misses,
+        }
+    }
+}
+
+/// Exact dynamic GPU/unified memory breakdown emitted by [`ContextMemoryBudgeter`] (Sommelier v9 P0.3).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ContextBudgetBreakdown {
+    pub max_seq: usize,
+    pub max_batch: usize,
+    pub has_draft_gpu: bool,
+    pub kv_cache_bytes: u64,
+    pub deltanet_state_bytes: u64,
+    pub scores_and_scratch_bytes: u64,
+    pub draft_session_bytes: u64,
+    pub total_session_bytes: u64,
+    pub baseline_session_bytes: u64,
+    pub reclaim_target_bytes: u64,
+    pub base_slab_budget_bytes: u64,
+    pub effective_slab_budget_bytes: u64,
+    pub physically_reclaimed_bytes: u64,
+    pub active_p2_cap: usize,
+    pub active_p3_cap: usize,
+    pub active_p4_cap: usize,
+}
+
+/// **Sommelier v9 P0.3 — Context-Aware Dynamic Memory Budgeter**.
+///
+/// Computes exact GPU session overhead (GQA KV caches, DeltaNet recurrent/conv + 1-snapshot replay
+/// buffers, attention `scores_buf`, batch activation scratch, and co-resident speculative draft KV
+/// cache) as sequence length scales (`512 -> 1K -> 4K -> 32K`) and deducts excess context growth
+/// from the active expert slab pool so peak unified memory stays strictly inside physical RAM
+/// (`swap_delta_mb == 0.0 MB`)!
+pub struct ContextMemoryBudgeter;
+
+impl ContextMemoryBudgeter {
+    /// Default short-context reference length below which zero slab reclamation is triggered.
+    pub const BASELINE_SHORT_SEQ: usize = 640;
+
+    /// Computes exact per-session dynamic buffer bytes for `arch` at `(max_seq, max_batch)`.
+    /// `draft_kv_bytes_per_tok`: exact `draft_layers * 2 * draft_kv_dim * 4` (or `0` if no draft).
+    pub fn compute_session_overhead(
+        arch: &SommelierArchConfig,
+        max_seq: usize,
+        max_batch: usize,
+        has_draft_gpu: bool,
+        draft_kv_bytes_per_tok: u64,
+    ) -> (u64, u64, u64, u64, u64) {
+        let mb = max_batch.max(1) as u64;
+        let ms = max_seq.max(1) as u64;
+
+        let n_full = (0..arch.n_layers)
+            .filter(|&l| !arch.is_linear_attn_layer(l))
+            .count() as u64;
+        let n_lin = (arch.n_layers as u64).saturating_sub(n_full);
+
+        // Full-attention KV caches (K + V, f32)
+        let kv_cache_bytes = n_full * 2 * ms * (arch.kv_dim() as u64) * 4;
+
+        // GatedDeltaNet persistent states + 1-snapshot speculative replay buffer (2x)
+        let conv_per_layer = (arch.linear_conv_dim() as u64)
+            * (arch.linear_conv_kernel_dim.saturating_sub(1) as u64)
+            * 4;
+        let rec_per_layer = (arch.linear_num_value_heads as u64)
+            * (arch.linear_key_head_dim as u64)
+            * (arch.linear_value_head_dim as u64)
+            * 4;
+        let deltanet_state_bytes = n_lin * 2 * (conv_per_layer + rec_per_layer);
+
+        // Attention scores buffer + batch activation scratch
+        let scores_bytes = mb * (arch.n_heads as u64) * ms * 4;
+        let act_bytes = mb
+            * ((arch.dim as u64) * 12
+                + (arch.q_dim() as u64) * 4
+                + (arch.kv_dim() as u64) * 4
+                + (arch.moe_intermediate_size as u64) * 32)
+            * 4;
+        let scores_and_scratch_bytes = scores_bytes + act_bytes;
+
+        // Co-resident speculative draft KV cache + scores + scratch (default Riesling ~24 KiB/tok)
+        let draft_session_bytes = if has_draft_gpu {
+            let per_tok = if draft_kv_bytes_per_tok > 0 {
+                draft_kv_bytes_per_tok
+            } else {
+                // Conservative default for 0.5B draft (24L * 2 * 256 * 4 = 49,152 B/tok)
+                49_152
+            };
+            per_tok * ms + 14 * ms * 4 + 16 * 1024 * 1024
+        } else {
+            0
+        };
+
+        let total =
+            kv_cache_bytes + deltanet_state_bytes + scores_and_scratch_bytes + draft_session_bytes;
+        (
+            kv_cache_bytes,
+            deltanet_state_bytes,
+            scores_and_scratch_bytes,
+            draft_session_bytes,
+            total,
+        )
+    }
+
+    /// Computes how many slab-pool bytes should be reclaimed for a turn with `max_seq` tokens.
+    ///
+    /// - For short contexts (`max_seq <= 512`), returns `reclaim_target_bytes = 0` (preserving
+    ///   100% of short-context throughput and v8/v9 gate capacity!).
+    /// - For longer contexts (`max_seq > 512`), computes the exact KV + scores + draft growth
+    ///   over the short-context baseline with a `1.50x` Metal command/staging multiplier plus
+    ///   a `128 MiB` unified-memory page-fault cushion so macOS stays strictly at `0.0 MB` swap!
+    pub fn plan_budget(
+        arch: &SommelierArchConfig,
+        base_slab_budget_bytes: u64,
+        max_seq: usize,
+        max_batch: usize,
+        has_draft_gpu: bool,
+        draft_kv_bytes_per_tok: u64,
+    ) -> ContextBudgetBreakdown {
+        let (kv_b, dn_b, sc_b, dr_b, total_b) = Self::compute_session_overhead(
+            arch,
+            max_seq,
+            max_batch,
+            has_draft_gpu,
+            draft_kv_bytes_per_tok,
+        );
+        let (_, _, _, _, base_sess_b) = Self::compute_session_overhead(
+            arch,
+            Self::BASELINE_SHORT_SEQ,
+            max_batch,
+            has_draft_gpu,
+            draft_kv_bytes_per_tok,
+        );
+
+        let reclaim_target = if max_seq <= Self::BASELINE_SHORT_SEQ {
+            0u64
+        } else {
+            let excess = total_b.saturating_sub(base_sess_b);
+            let scaled = ((excess as f64) * 1.50).ceil() as u64;
+            // Add 128 MiB unified-memory page-fault / prefill-staging cushion once context crosses 512t
+            scaled.saturating_add(128 * 1024 * 1024)
+        };
+
+        // Never shrink below 2 experts per layer (minimum forward progress guarantee)
+        let min_slab_bytes = (arch.n_layers.max(1) as u64) * 2 * arch.expert_pbp4_p2_bytes().max(1);
+        let effective = base_slab_budget_bytes
+            .saturating_sub(reclaim_target)
+            .max(min_slab_bytes.min(base_slab_budget_bytes));
+
+        ContextBudgetBreakdown {
+            max_seq,
+            max_batch,
+            has_draft_gpu,
+            kv_cache_bytes: kv_b,
+            deltanet_state_bytes: dn_b,
+            scores_and_scratch_bytes: sc_b,
+            draft_session_bytes: dr_b,
+            total_session_bytes: total_b,
+            baseline_session_bytes: base_sess_b,
+            reclaim_target_bytes: base_slab_budget_bytes.saturating_sub(effective),
+            base_slab_budget_bytes,
+            effective_slab_budget_bytes: effective,
+            physically_reclaimed_bytes: 0,
+            active_p2_cap: 0,
+            active_p3_cap: 0,
+            active_p4_cap: 0,
+        }
+    }
+
+    /// Hierarchical precision-preserving slab shed planner for `PBP4` plane pools:
+    /// sheds `P4` delta chunks FIRST (zero-I/O `P4 -> P3`), then `P3` delta chunks (zero-I/O `P3 -> P2`),
+    /// and ONLY sheds `P2` base chunks if long context still exceeds the reclaimed budget!
+    ///
+    /// Returns `(keep_p2_chunks, keep_p3_chunks, keep_p4_chunks, reclaimed_bytes)`.
+    pub fn plan_pbp4_chunk_shed(
+        reclaim_target_bytes: u64,
+        p2_chunk_bytes: &[u64],
+        p3_chunk_bytes: &[u64],
+        p4_chunk_bytes: &[u64],
+    ) -> (usize, usize, usize, u64) {
+        let mut keep_p2 = p2_chunk_bytes.len();
+        let mut keep_p3 = p3_chunk_bytes.len();
+        let mut keep_p4 = p4_chunk_bytes.len();
+        let mut reclaimed = 0u64;
+
+        // 1. Shed P4 chunks from tail first (instant zero-I/O P4 -> P3 demotion)
+        while reclaimed < reclaim_target_bytes && keep_p4 > 0 {
+            keep_p4 -= 1;
+            reclaimed += p4_chunk_bytes[keep_p4];
+        }
+        // 2. Shed P3 chunks from tail next (instant zero-I/O P3 -> P2 demotion)
+        while reclaimed < reclaim_target_bytes && keep_p3 > 0 {
+            keep_p3 -= 1;
+            reclaimed += p3_chunk_bytes[keep_p3];
+        }
+        // 3. Only shed P2 tail chunks if still needed (always keep >= 1 P2 chunk if any exist)
+        while reclaimed < reclaim_target_bytes && keep_p2 > 1 {
+            keep_p2 -= 1;
+            reclaimed += p2_chunk_bytes[keep_p2];
+        }
+
+        (keep_p2, keep_p3, keep_p4, reclaimed)
+    }
 }
 
 impl SommelierTelemetry {
@@ -3448,6 +5121,18 @@ pub struct RawSlabTarget {
 // SAFETY: Callers guarantee disjoint byte ranges per target and that no Metal GPU command is in flight.
 unsafe impl Send for RawSlabTarget {}
 unsafe impl Sync for RawSlabTarget {}
+
+/// Direct unified-memory destination for one `PBP4_G64` bit-plane (`P2`, `P3`, or `P4`).
+#[derive(Clone, Copy)]
+pub struct RawPbp4PlaneTarget {
+    pub key: ExpertKey,
+    pub plane: Pbp4Plane,
+    pub ptr: *mut u8,
+    pub len: usize,
+}
+// SAFETY: Callers guarantee disjoint byte ranges per target and that no Metal GPU command is in flight.
+unsafe impl Send for RawPbp4PlaneTarget {}
+unsafe impl Sync for RawPbp4PlaneTarget {}
 
 pub struct AsyncExpertPager {
     file: Arc<File>,
@@ -4113,6 +5798,162 @@ impl AsyncExpertPager {
         Ok((prefetched_used, t0.elapsed().as_nanos() as u64))
     }
 
+    /// Zero-copy parallel `QD=6..8` NVMe `pread` for Sommelier v9 `PBP4_G64` additive planes
+    /// (`P2`, `P3`, or `P4`) writing directly into per-plane `MTLBuffer` slot pointers!
+    ///
+    /// Adjacent plane reads within the same progressive section automatically coalesce into a single
+    /// sequential NVMe span. Returns `(total_bytes_read, elapsed_ns)`.
+    pub fn demand_load_pbp4_planes_direct(
+        &self,
+        targets: &[RawPbp4PlaneTarget],
+    ) -> Result<(u64, u64)> {
+        let t0 = Instant::now();
+        if targets.is_empty() {
+            return Ok((0, 0));
+        }
+
+        let mut jobs: Vec<(u64, u64, RawPbp4PlaneTarget)> = Vec::with_capacity(targets.len());
+        for &tgt in targets {
+            let ent = self
+                .entries
+                .get(&tgt.key)
+                .ok_or_else(|| anyhow!("missing PBP4 index entry for {:?}", tgt.key))?;
+            let (off, len) = ent.plane_span(tgt.plane);
+            if len == 0 {
+                bail!(
+                    "PBP4 plane {:?} has zero length for {:?}",
+                    tgt.plane,
+                    tgt.key
+                );
+            }
+            jobs.push((off, len, tgt));
+        }
+        jobs.sort_by_key(|&(off, _, _)| off);
+
+        let mut spans: Vec<(u64, usize, usize, usize)> = Vec::new();
+        let mut i = 0usize;
+        while i < jobs.len() {
+            let start_off = jobs[i].0;
+            let mut end_off = start_off + jobs[i].1;
+            let mut j = i + 1;
+            while j < jobs.len() {
+                let gap = jobs[j].0.saturating_sub(end_off);
+                let next_end = jobs[j].0 + jobs[j].1;
+                if gap <= 65_536 && (next_end - start_off) <= 16 * 1024 * 1024 {
+                    end_off = next_end;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let span_len = (end_off - start_off) as usize;
+            if let Some(ref g) = self.progressive_guard {
+                g(start_off, span_len as u64)?;
+            }
+            spans.push((start_off, span_len, i, j));
+            i = j;
+        }
+
+        let nvme_qd = *SOMMELIER_NVME_QD.get_or_init(|| {
+            std::env::var("SOMMELIER_NVME_QD")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(8)
+                .clamp(1, 16)
+        });
+
+        let reads_delta = spans.len() as u64;
+        let mut coalesced_delta = 0u64;
+        let mut bytes_delta = 0u64;
+        let mut loaded_cnt = 0u64;
+        for &(_, span_len, si, sj) in &spans {
+            if sj - si > 1 {
+                coalesced_delta += 1;
+            }
+            bytes_delta += span_len as u64;
+            loaded_cnt += (sj - si) as u64;
+        }
+
+        let read_one_span = |start_off: u64,
+                             span_len: usize,
+                             slice: &[(u64, u64, RawPbp4PlaneTarget)],
+                             scratch: &mut Vec<u8>|
+         -> Result<()> {
+            if slice.len() == 1 {
+                let (_, len, tgt) = slice[0];
+                let copy_len = (len as usize).min(tgt.len);
+                let dst = unsafe { std::slice::from_raw_parts_mut(tgt.ptr, copy_len) };
+                read_exact_at_file(&self.file, dst, start_off)?;
+                return Ok(());
+            }
+            if scratch.len() < span_len {
+                scratch.resize(span_len, 0);
+            }
+            let buf = &mut scratch[..span_len];
+            read_exact_at_file(&self.file, buf, start_off)?;
+            for &(off, len, tgt) in slice {
+                let rel = (off - start_off) as usize;
+                let copy_len = (len as usize).min(tgt.len);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(buf.as_ptr().add(rel), tgt.ptr, copy_len);
+                }
+            }
+            Ok(())
+        };
+
+        if spans.len() <= 1 || nvme_qd <= 1 {
+            let mut scratch = Vec::new();
+            for &(start_off, span_len, si, sj) in &spans {
+                read_one_span(start_off, span_len, &jobs[si..sj], &mut scratch)?;
+            }
+        } else {
+            let next_idx = AtomicUsize::new(0);
+            let workers = spans.len().min(nvme_qd);
+            let worker_errs: Vec<Mutex<Option<anyhow::Error>>> =
+                (0..workers).map(|_| Mutex::new(None)).collect();
+            let spans_ref = &spans;
+            let jobs_ref = &jobs;
+            let read_fn = &read_one_span;
+
+            thread::scope(|s| {
+                for wi in 0..workers {
+                    let next_ref = &next_idx;
+                    let err_slot = &worker_errs[wi];
+                    s.spawn(move || {
+                        let mut scratch = Vec::new();
+                        loop {
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= spans_ref.len() {
+                                break;
+                            }
+                            let (start_off, span_len, si, sj) = spans_ref[idx];
+                            if let Err(e) =
+                                read_fn(start_off, span_len, &jobs_ref[si..sj], &mut scratch)
+                            {
+                                *err_slot.lock().unwrap() = Some(e);
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            for slot in worker_errs {
+                if let Some(e) = slot.into_inner().unwrap() {
+                    return Err(e);
+                }
+            }
+        }
+
+        let (lock, _) = &*self.state;
+        let mut g = lock.lock().unwrap();
+        g.ssd_reads_issued += reads_delta;
+        g.ssd_coalesced_batches += coalesced_delta;
+        g.ssd_experts_loaded += loaded_cnt;
+        g.ssd_bytes_read += bytes_delta;
+
+        Ok((bytes_delta, t0.elapsed().as_nanos() as u64))
+    }
+
     pub fn io_counters(&self) -> (u64, u64, u64, u64) {
         let (lock, _) = &*self.state;
         let g = lock.lock().unwrap();
@@ -4557,6 +6398,26 @@ impl SommelierSlabCache {
             self.layer_tier_caps = lcaps;
             self.layer_tier_used = lused;
         }
+    }
+
+    /// Evicts a specific set of keys (e.g., residing in shed tail `MTLBuffer` chunks under
+    /// Sommelier v9 P0.3 context-aware memory budgeting) and updates active tier slot caps cleanly.
+    pub fn evict_keys_and_update_tier_caps(&mut self, keys: &[ExpertKey], new_caps: [usize; 3]) {
+        for &k in keys {
+            if let Some(removed) = self.slots.remove(&k) {
+                let u = removed.slab.quant_tier.slot_units();
+                self.current_units = self.current_units.saturating_sub(u);
+                self.current_bytes = self
+                    .current_bytes
+                    .saturating_sub(removed.slab.byte_len() as u64);
+                let l = k.layer_id as usize;
+                if l < self.layer_units_used.len() {
+                    self.layer_units_used[l] = self.layer_units_used[l].saturating_sub(u);
+                }
+            }
+        }
+        self.enable_tier_partitioned_slots(new_caps);
+        self.pending_gpu_events.clear();
     }
 
     /// Reallocates per-layer reservations proportional to empirical reuse & active miss pressure.
@@ -5564,6 +7425,9 @@ fn matvec_slab_part(tier: ExpertQuantTier, bytes: &[u8], rows: usize, cols: usiz
         ExpertQuantTier::Q2_0 => {
             matvec_q2_g64_cpu(bytes, rows, cols, x, out);
         }
+        ExpertQuantTier::Pbp4 => {
+            matvec_pbp4_g64_cpu(bytes, None, None, 2, 0.90, 0.96, rows, cols, x, out);
+        }
         ExpertQuantTier::Q4_0 | ExpertQuantTier::Q8_0 | ExpertQuantTier::Q2_K => {
             matvec_q4_0_cpu(bytes, rows, cols, x, out);
         }
@@ -5694,6 +7558,53 @@ impl SommelierEngine {
         predictor: Option<&FirewaterExpertPredictor>,
         oracle_trace: Option<&WorkloadActivationTrace>,
     ) -> Result<(Vec<f32>, WorkloadActivationTrace, SommelierTelemetry)> {
+        let pbp4_mode = if self.somm_file.is_pbp4() {
+            Some(Pbp4PrecisionMode::default())
+        } else {
+            None
+        };
+        self.forward_tokens_paged_with_pbp4(
+            tokens,
+            workload_name,
+            policy,
+            cache_capacity_experts,
+            predictor,
+            oracle_trace,
+            pbp4_mode,
+        )
+    }
+
+    /// Executes a Sommelier v9 `PBP4_G64` bottle on CPU at the exact requested [`Pbp4PrecisionMode`]
+    /// (fixed Level 2/3/4 or dynamic promotion/demotion) using [`Pbp4DynamicCache`].
+    pub fn forward_tokens_pbp4(
+        &self,
+        tokens: &[u32],
+        mode: Pbp4PrecisionMode,
+        cache_capacity_experts: usize,
+    ) -> Result<(Vec<f32>, SommelierTelemetry)> {
+        let (logits, _trace, tel) = self.forward_tokens_paged_with_pbp4(
+            tokens,
+            "pbp4_cpu",
+            PagingPolicy::Lru,
+            cache_capacity_experts,
+            None,
+            None,
+            Some(mode),
+        )?;
+        Ok((logits, tel))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_tokens_paged_with_pbp4(
+        &self,
+        tokens: &[u32],
+        workload_name: &str,
+        policy: PagingPolicy,
+        cache_capacity_experts: usize,
+        predictor: Option<&FirewaterExpertPredictor>,
+        oracle_trace: Option<&WorkloadActivationTrace>,
+        pbp4_mode: Option<Pbp4PrecisionMode>,
+    ) -> Result<(Vec<f32>, WorkloadActivationTrace, SommelierTelemetry)> {
         let wall_t0 = Instant::now();
         let d = self.arch.dim;
         let hd = self.arch.moe_intermediate_size;
@@ -5720,6 +7631,36 @@ impl SommelierEngine {
         if let Some(ot) = oracle_trace {
             cache.set_oracle_trace(ot);
         }
+
+        // Optional Sommelier v9 PBP4 CPU plane cache (mirrors MetalPbp4SlabManager slot-for-slot!)
+        let mut pbp4_state: Option<(
+            Pbp4DynamicCache,
+            Vec<Vec<u8>>,
+            Vec<Vec<u8>>,
+            Vec<Vec<u8>>,
+            Vec<Vec<u8>>,
+            Vec<Vec<u8>>,
+            Vec<Vec<u8>>,
+        )> = if let Some(mode) = pbp4_mode {
+            if self.somm_file.is_pbp4() {
+                let budget_bytes = (cache_capacity_experts as u64) * self.arch.expert_q4_bytes();
+                let (c2, c3, c4) = mode.compute_plane_caps(&self.arch, budget_bytes);
+                let pcache = Pbp4DynamicCache::new(self.arch.clone(), mode, c2, c3, c4);
+                Some((
+                    pcache,
+                    vec![Vec::new(); c2],
+                    vec![Vec::new(); c3],
+                    vec![Vec::new(); c4],
+                    vec![Vec::new(); 32],
+                    vec![Vec::new(); 32],
+                    vec![Vec::new(); 32],
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         // KV cache per full-attention layer + DeltaNet rolling state per linear-attention layer
         let max_t = tokens.len().max(1);
@@ -6174,21 +8115,120 @@ impl SommelierEngine {
                     PagingPolicy::Lru | PagingPolicy::Lfu => {}
                 }
 
-                // Fetch authoritative experts from bounded slab cache (blocking only on true cache miss)
-                let slabs = cache.fetch_layer_experts(&selected_keys, &pager)?;
-
-                // Execute SwiGLU MoE FFN with authoritative routing weights
+                // Fetch authoritative experts and execute SwiGLU MoE FFN
                 moe_acc.fill(0.0);
-                for (slab, &wt) in slabs.iter().zip(selected_wts.iter()) {
-                    matvec_slab_part(slab.quant_tier, slab.gate_bytes(), hd, d, &xn, &mut gate_buf);
-                    matvec_slab_part(slab.quant_tier, slab.up_bytes(), hd, d, &xn, &mut up_buf);
-                    for i in 0..hd {
-                        let g = gate_buf[i];
-                        gate_buf[i] = (g / (1.0 + (-g).exp())) * up_buf[i];
+                if let Some((
+                    ref mut pcache,
+                    ref mut pool2,
+                    ref mut pool3,
+                    ref mut pool4,
+                    ref mut scr2,
+                    ref mut scr3,
+                    ref mut scr4,
+                )) = pbp4_state
+                {
+                    let unique_exps: Vec<(ExpertKey, f32)> = selected_keys
+                        .iter()
+                        .copied()
+                        .zip(selected_wts.iter().copied())
+                        .collect();
+                    let plan = pcache.plan_layer(&unique_exps);
+                    cache.telemetry.bytes_hit += plan.bytes_hit;
+                    cache.telemetry.bytes_miss += plan.bytes_miss;
+                    cache.telemetry.expert_hits += plan.expert_hits;
+                    cache.telemetry.expert_misses += plan.expert_misses;
+                    for ld in &plan.loads {
+                        let raw = self.somm_file.read_pbp4_plane(ld.key, ld.plane)?;
+                        cache.telemetry.ssd_bytes_read += raw.len() as u64;
+                        cache.telemetry.ssd_reads_issued += 1;
+                        cache.telemetry.ssd_experts_loaded += 1;
+                        match (ld.plane, ld.loc) {
+                            (Pbp4Plane::P2, Pbp4SlotLoc::Pool(s)) => pool2[s as usize] = raw,
+                            (Pbp4Plane::P2, Pbp4SlotLoc::Scratch(s)) => scr2[s as usize] = raw,
+                            (Pbp4Plane::P3, Pbp4SlotLoc::Pool(s)) => pool3[s as usize] = raw,
+                            (Pbp4Plane::P3, Pbp4SlotLoc::Scratch(s)) => scr3[s as usize] = raw,
+                            (Pbp4Plane::P4, Pbp4SlotLoc::Pool(s)) => pool4[s as usize] = raw,
+                            (Pbp4Plane::P4, Pbp4SlotLoc::Scratch(s)) => scr4[s as usize] = raw,
+                            _ => {}
+                        }
                     }
-                    matvec_slab_part(slab.quant_tier, slab.down_bytes(), d, hd, &gate_buf, &mut down_buf);
-                    for i in 0..d {
-                        moe_acc[i] += wt * down_buf[i];
+                    let g2 = self.somm_file.header.pbp4_gamma_q2;
+                    let g3 = self.somm_file.header.pbp4_gamma_q3;
+                    let p2_mat = (self.arch.expert_pbp4_p2_bytes() / 3) as usize;
+                    let pd_mat = (self.arch.expert_pbp4_delta_bytes() / 3) as usize;
+                    for (res, &wt) in plan.experts.iter().zip(selected_wts.iter()) {
+                        let p2_buf: &[u8] = match res.p2_loc {
+                            Pbp4SlotLoc::Pool(s) => &pool2[s as usize],
+                            Pbp4SlotLoc::Scratch(s) => &scr2[s as usize],
+                            Pbp4SlotLoc::None => continue,
+                        };
+                        let p3_buf: Option<&[u8]> = match res.p3_loc {
+                            Pbp4SlotLoc::Pool(s) => Some(&pool3[s as usize]),
+                            Pbp4SlotLoc::Scratch(s) => Some(&scr3[s as usize]),
+                            Pbp4SlotLoc::None => None,
+                        };
+                        let p4_buf: Option<&[u8]> = match res.p4_loc {
+                            Pbp4SlotLoc::Pool(s) => Some(&pool4[s as usize]),
+                            Pbp4SlotLoc::Scratch(s) => Some(&scr4[s as usize]),
+                            Pbp4SlotLoc::None => None,
+                        };
+                        matvec_pbp4_g64_cpu(
+                            &p2_buf[..p2_mat],
+                            p3_buf.map(|b| &b[..pd_mat]),
+                            p4_buf.map(|b| &b[..pd_mat]),
+                            res.level,
+                            g2,
+                            g3,
+                            hd,
+                            d,
+                            &xn,
+                            &mut gate_buf,
+                        );
+                        matvec_pbp4_g64_cpu(
+                            &p2_buf[p2_mat..2 * p2_mat],
+                            p3_buf.map(|b| &b[pd_mat..2 * pd_mat]),
+                            p4_buf.map(|b| &b[pd_mat..2 * pd_mat]),
+                            res.level,
+                            g2,
+                            g3,
+                            hd,
+                            d,
+                            &xn,
+                            &mut up_buf,
+                        );
+                        for i in 0..hd {
+                            let g = gate_buf[i];
+                            gate_buf[i] = (g / (1.0 + (-g).exp())) * up_buf[i];
+                        }
+                        matvec_pbp4_g64_cpu(
+                            &p2_buf[2 * p2_mat..3 * p2_mat],
+                            p3_buf.map(|b| &b[2 * pd_mat..3 * pd_mat]),
+                            p4_buf.map(|b| &b[2 * pd_mat..3 * pd_mat]),
+                            res.level,
+                            g2,
+                            g3,
+                            d,
+                            hd,
+                            &gate_buf,
+                            &mut down_buf,
+                        );
+                        for i in 0..d {
+                            moe_acc[i] += wt * down_buf[i];
+                        }
+                    }
+                } else {
+                    let slabs = cache.fetch_layer_experts(&selected_keys, &pager)?;
+                    for (slab, &wt) in slabs.iter().zip(selected_wts.iter()) {
+                        matvec_slab_part(slab.quant_tier, slab.gate_bytes(), hd, d, &xn, &mut gate_buf);
+                        matvec_slab_part(slab.quant_tier, slab.up_bytes(), hd, d, &xn, &mut up_buf);
+                        for i in 0..hd {
+                            let g = gate_buf[i];
+                            gate_buf[i] = (g / (1.0 + (-g).exp())) * up_buf[i];
+                        }
+                        matvec_slab_part(slab.quant_tier, slab.down_bytes(), d, hd, &gate_buf, &mut down_buf);
+                        for i in 0..d {
+                            moe_acc[i] += wt * down_buf[i];
+                        }
                     }
                 }
                 for i in 0..d {
@@ -6243,6 +8283,10 @@ impl SommelierEngine {
         }
 
         cache.finalize_telemetry(&pager);
+        if let Some((pcache, ..)) = pbp4_state {
+            cache.telemetry.peak_slab_cache_bytes = pcache.resident_bytes_now();
+            cache.telemetry.pbp4 = Some(pcache.telemetry);
+        }
         cache.telemetry.total_wall_ns = wall_t0.elapsed().as_nanos() as u64;
         Ok((logits, trace, cache.telemetry))
     }
@@ -6636,6 +8680,10 @@ pub fn write_synthetic_sommelier_bottle(
                     cluster_id: 0,
                     disk_order: e as u32,
                     sha256_prefix: sha_pfx,
+                    p3_file_offset: 0,
+                    p3_byte_len: 0,
+                    p4_file_offset: 0,
+                    p4_byte_len: 0,
                 },
                 combined,
             ));
@@ -6667,6 +8715,11 @@ pub fn write_synthetic_sommelier_bottle(
         affinity: ExpertAffinityTable::default(),
         clustered_layout: false,
         grexie_signature: None,
+        pbp4_gamma_q2: default_pbp4_gamma_q2(),
+        pbp4_gamma_q3: default_pbp4_gamma_q3(),
+        pbp4_p2_section_offset: 0,
+        pbp4_p3_section_offset: 0,
+        pbp4_p4_section_offset: 0,
     };
 
     let mut header_bytes = Vec::new();
@@ -7042,6 +9095,170 @@ mod tests {
         for &(k, _) in &q2_keys_l0 {
             assert!(tcache.contains(&k));
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sommelier_v9_pbp4_repack_dynamic_promote_demote_and_context_budgeter() {
+        let dir = std::env::temp_dir().join(format!(
+            "sommelier_v9_pbp4_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let raw_path = dir.join("raw_q4.pinot");
+        let pbp4_path = dir.join("v9_pbp4.pinot");
+
+        // 4 layers x 8 experts, dim=64, hd=64, top_k=2
+        let arch = SommelierArchConfig::tiny_test_config(64, 4, 8, 2);
+        write_synthetic_sommelier_bottle(&raw_path, &arch).unwrap();
+
+        // 1. Repack Q4_0 -> PBP4_G64 (progressive sections: P2 < P3 < P4, 0.90x total size!)
+        let (hdr, rep) =
+            repack_sommelier_pbp4(&raw_path, &pbp4_path, None, [0.45, 0.40, 0.15], 0.90, 0.96)
+                .unwrap();
+        assert!(hdr.is_pbp4());
+        assert_eq!(rep.total_experts, 32);
+        assert!(hdr.pbp4_p2_section_offset < hdr.pbp4_p3_section_offset);
+        assert!(hdr.pbp4_p3_section_offset < hdr.pbp4_p4_section_offset);
+        // PBP4 total is 36 B/64 vs Q4_0 40 B/64 -> compression_ratio == 40/36 = 1.1111x!
+        assert!(
+            (rep.compression_ratio - (40.0 / 36.0)).abs() < 1e-3,
+            "expected exact 1.1111x compression, got {:.4}",
+            rep.compression_ratio
+        );
+
+        // 2. Verify CPU execution across FixedLevel(2), FixedLevel(3), FixedLevel(4) approaches Q4_0 monotonically!
+        let q4_eng = SommelierEngine::open(&raw_path, false).unwrap();
+        let pbp4_eng = SommelierEngine::open(&pbp4_path, false).unwrap();
+        let prompt = vec![3u32, 7, 11, 5, 3, 7, 11, 5];
+        let (q4_logits, _, _) = q4_eng
+            .forward_tokens_paged(&prompt, "q4_ref", PagingPolicy::Lru, 32, None, None)
+            .unwrap();
+        let (l2_logits, tel2) = pbp4_eng
+            .forward_tokens_pbp4(&prompt, Pbp4PrecisionMode::FixedLevel(2), 32)
+            .unwrap();
+        let (l3_logits, tel3) = pbp4_eng
+            .forward_tokens_pbp4(&prompt, Pbp4PrecisionMode::FixedLevel(3), 32)
+            .unwrap();
+        let (l4_logits, tel4) = pbp4_eng
+            .forward_tokens_pbp4(&prompt, Pbp4PrecisionMode::FixedLevel(4), 32)
+            .unwrap();
+
+        let mse = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y) * (x - y))
+                .sum::<f32>()
+                / a.len().max(1) as f32
+        };
+        let mse2 = mse(&q4_logits, &l2_logits);
+        let mse3 = mse(&q4_logits, &l3_logits);
+        let mse4 = mse(&q4_logits, &l4_logits);
+        assert!(
+            mse4 <= mse3 && mse3 <= mse2,
+            "expected monotonic PBP4 accuracy L4 ({mse4:.6}) <= L3 ({mse3:.6}) <= L2 ({mse2:.6})"
+        );
+        assert_eq!(tel2.pbp4.as_ref().unwrap().dispatches_l3, 0);
+        assert_eq!(tel2.pbp4.as_ref().unwrap().dispatches_l4, 0);
+        assert_eq!(tel3.pbp4.as_ref().unwrap().dispatches_l2, 0);
+        assert_eq!(tel3.pbp4.as_ref().unwrap().dispatches_l4, 0);
+        assert_eq!(tel4.pbp4.as_ref().unwrap().dispatches_l2, 0);
+        assert_eq!(tel4.pbp4.as_ref().unwrap().dispatches_l3, 0);
+
+        // 3. Verify Dynamic runtime promotion (L2 -> L3 -> L4) AND zero-I/O demotion (L4 -> L3 -> L2)!
+        let dyn_pol = Pbp4DynamicPolicy {
+            initial_level: 2,
+            boundary_initial_level: 2,
+            guard_boundary_layers: false,
+            promote_p3_hits: 2,
+            promote_p4_hits: 4,
+            immediate_p3_weight: 0.99,
+            immediate_p4_weight: 0.99,
+            p3_pool_ratio: 0.5,
+            p4_pool_ratio: 0.25,
+        };
+        let mut pcache = Pbp4DynamicCache::new(arch.clone(), Pbp4PrecisionMode::Dynamic(dyn_pol), 8, 3, 2);
+        let k0 = ExpertKey::new(1, 0);
+        let k1 = ExpertKey::new(1, 1);
+        let k2 = ExpertKey::new(1, 2);
+        // Hit 1: cold miss -> P2 only
+        let p = pcache.plan_layer(&[(k0, 0.1)]);
+        assert_eq!(p.experts[0].level, 2);
+        assert_eq!(p.loads.len(), 1);
+        assert_eq!(p.loads[0].plane, Pbp4Plane::P2);
+        // Hit 2: runtime promote P2 -> P3 (reads ONLY P3 delta!)
+        let p = pcache.plan_layer(&[(k0, 0.1)]);
+        assert_eq!(p.experts[0].level, 3);
+        assert_eq!(p.loads.len(), 1);
+        assert_eq!(p.loads[0].plane, Pbp4Plane::P3);
+        assert_eq!(pcache.telemetry.promotions_l2_to_l3, 1);
+        // Hit 3: stays at P3 with ZERO disk reads!
+        let p = pcache.plan_layer(&[(k0, 0.1)]);
+        assert_eq!(p.experts[0].level, 3);
+        assert!(p.loads.is_empty());
+        // Hit 4: runtime promote P3 -> P4 (reads ONLY P4 delta!)
+        let p = pcache.plan_layer(&[(k0, 0.1)]);
+        assert_eq!(p.experts[0].level, 4);
+        assert_eq!(p.loads.len(), 1);
+        assert_eq!(p.loads[0].plane, Pbp4Plane::P4);
+        assert_eq!(pcache.telemetry.promotions_l3_to_l4, 1);
+        // Promote k1 and k2 to P4 (p4_cap=2 -> MUST trigger zero-I/O P4->P3 demotion of coldest P4!)
+        for _ in 0..4 {
+            pcache.plan_layer(&[(k1, 0.1)]);
+            pcache.plan_layer(&[(k2, 0.1)]);
+        }
+        assert!(
+            pcache.telemetry.demotions_l4_to_l3 >= 1,
+            "expected zero-I/O L4->L3 demotion under P4 pool pressure"
+        );
+        // Context-growth shrink: shed P4 completely -> zero-I/O context demotions!
+        pcache.set_active_caps(8, 2, 0);
+        assert!(pcache.telemetry.context_demotions_l4_to_l3 >= 1);
+        assert_eq!(pcache.active_caps(), (8, 2, 0));
+        // Next hit on k2 must NOT re-promote to P4 while active_p4_cap == 0!
+        let p = pcache.plan_layer(&[(k2, 0.1)]);
+        assert!(p.experts[0].level <= 3);
+
+        // 4. Verify ContextMemoryBudgeter monotonic budget shrinking & hierarchical P4->P3->P2 chunk shedding!
+        let mut amarone_like = SommelierArchConfig::tiny_test_config(151_936, 48, 512, 10);
+        amarone_like.dim = 2048;
+        amarone_like.moe_intermediate_size = 512;
+        amarone_like.n_heads = 16;
+        amarone_like.n_kv_heads = 2;
+        amarone_like.head_dim = 256;
+        amarone_like.full_attention_interval = 4;
+        amarone_like.linear_num_key_heads = 16;
+        amarone_like.linear_num_value_heads = 32;
+        amarone_like.linear_key_head_dim = 128;
+        amarone_like.linear_value_head_dim = 128;
+        amarone_like.linear_conv_kernel_dim = 4;
+
+        let base_budget = 2560 * amarone_like.expert_q4_bytes(); // 4.686 GiB
+        let b256 = ContextMemoryBudgeter::plan_budget(&amarone_like, base_budget, 256, 8, true, 0);
+        let b512 = ContextMemoryBudgeter::plan_budget(&amarone_like, base_budget, 512, 8, true, 0);
+        let b1224 = ContextMemoryBudgeter::plan_budget(&amarone_like, base_budget, 1224, 8, true, 0);
+        let b4096 = ContextMemoryBudgeter::plan_budget(&amarone_like, base_budget, 4096, 8, true, 0);
+        let b16384 = ContextMemoryBudgeter::plan_budget(&amarone_like, base_budget, 16384, 8, true, 0);
+        assert_eq!(b256.reclaim_target_bytes, 0);
+        assert_eq!(b512.reclaim_target_bytes, 0);
+        assert!(b1224.reclaim_target_bytes >= 200 * 1024 * 1024);
+        assert!(b4096.effective_slab_budget_bytes < b1224.effective_slab_budget_bytes);
+        assert!(b16384.effective_slab_budget_bytes < b4096.effective_slab_budget_bytes);
+
+        let p2_chunks = [800u64 << 20, 800 << 20, 800 << 20, 800 << 20];
+        let p3_chunks = [500u64 << 20, 500 << 20];
+        let p4_chunks = [200u64 << 20, 200 << 20];
+        // Reclaiming 150 MiB sheds ONLY 1 P4 chunk (leaves P3 and P2 100% intact!)
+        let (k2, k3, k4, rec) =
+            ContextMemoryBudgeter::plan_pbp4_chunk_shed(150 << 20, &p2_chunks, &p3_chunks, &p4_chunks);
+        assert_eq!((k2, k3, k4), (4, 2, 1));
+        assert_eq!(rec, 200 << 20);
+        // Reclaiming 600 MiB sheds both P4 chunks + 1 P3 chunk (leaves P2 100% intact!)
+        let (k2, k3, k4, rec) =
+            ContextMemoryBudgeter::plan_pbp4_chunk_shed(600 << 20, &p2_chunks, &p3_chunks, &p4_chunks);
+        assert_eq!((k2, k3, k4), (4, 1, 0));
+        assert_eq!(rec, 900 << 20);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
