@@ -1,0 +1,97 @@
+{
+  "bottle": "~/.solid/sommelier/amarone__0.1.0-q4.pinot",
+  "cache_capacity_q4_equiv": 2560,
+  "direct_io_nocache": true,
+  "mean_decode_tok_s": 4.271381064380881,
+  "pass_rate_pct": 90.0,
+  "policy": "lru",
+  "routing": "transparent",
+  "swap_delta_mb": 0.0,
+  "swap_end_mb": 1909.12,
+  "swap_start_mb": 2403.25,
+  "tasks": [
+    {
+      "compiled": true,
+      "decode_tok_s": 4.573604296487564,
+      "error": "",
+      "generated_tokens": 117,
+      "id": "is_prime",
+      "passed": true
+    },
+    {
+      "compiled": true,
+      "decode_tok_s": 4.20760618989763,
+      "error": "",
+      "generated_tokens": 125,
+      "id": "binary_search",
+      "passed": true
+    },
+    {
+      "compiled": true,
+      "decode_tok_s": 4.459294662598798,
+      "error": "",
+      "generated_tokens": 56,
+      "id": "gcd",
+      "passed": true
+    },
+    {
+      "compiled": true,
+      "decode_tok_s": 4.151976445177085,
+      "error": "",
+      "generated_tokens": 132,
+      "id": "is_balanced",
+      "passed": true
+    },
+    {
+      "compiled": true,
+      "decode_tok_s": 4.840420288477679,
+      "error": "",
+      "generated_tokens": 116,
+      "id": "rle_encode",
+      "passed": true
+    },
+    {
+      "compiled": true,
+      "decode_tok_s": 4.496960485721302,
+      "error": "",
+      "generated_tokens": 103,
+      "id": "fib",
+      "passed": true
+    },
+    {
+      "compiled": true,
+      "decode_tok_s": 3.7659701864374813,
+      "error": "",
+      "generated_tokens": 168,
+      "id": "merge_sorted",
+      "passed": true
+    },
+    {
+      "compiled": true,
+      "decode_tok_s": 4.2789559615916914,
+      "error": "",
+      "generated_tokens": 114,
+      "id": "transpose",
+      "passed": true
+    },
+    {
+      "compiled": true,
+      "decode_tok_s": 4.815622278264881,
+      "error": "",
+      "generated_tokens": 94,
+      "id": "longest_common_prefix",
+      "passed": true
+    },
+    {
+      "compiled": false,
+      "decode_tok_s": 4.002597920120212,
+      "error": "error[E0277]: a value of type `HashMap<_, _>` cannot be built from an iterator over elements of type `&(char, {integer})`\n --> /var/folders/2b/r8y40rd53mxbc3b39nm_21w40000gn/T/somm_rustc_suite_89663/roman_to_int.rs:5:20\n",
+      "generated_tokens": 171,
+      "id": "roman_to_int",
+      "passed": false
+    }
+  ],
+  "tasks_compiled": 9,
+  "tasks_passed": 9,
+  "tasks_total": 10
+}

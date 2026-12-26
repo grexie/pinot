@@ -1,0 +1,11 @@
+[package]
+name = "solid-pinot-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared pure-Rust byte-level BPE tokenizer, Q4_0 block quantization, and bottle metadata types for Pinot and Pinot Firewater"
+
+[dependencies]
+serde.workspace = true
+anyhow.workspace = true

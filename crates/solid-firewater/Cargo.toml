@@ -1,0 +1,28 @@
+[package]
+name = "solid-firewater"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pinot Firewater — non-autoregressive JSON decision & calibrated probability model inspired by TypeSafe Jev (solid:pinot/firewater@0.1.0)"
+
+[lib]
+name = "solid_firewater"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = ["native"]
+native = ["dep:solid-native-abi"]
+wgpu = ["dep:wgpu", "dep:futures", "dep:solid-gpu"]
+
+[dependencies]
+solid-pinot-core.workspace = true
+solid-native-abi = { workspace = true, optional = true }
+solid-gpu = { workspace = true, features = ["wgpu"], optional = true }
+wgpu = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+anyhow.workspace = true

@@ -1,0 +1,42 @@
+{
+  "repo": "allenai/OLMoE-1B-7B-0924-Instruct",
+  "bottle_id": "olmoe-1b-7b:2026-q4",
+  "version": "0.1.0",
+  "n_layers": 16,
+  "n_experts": 64,
+  "n_groups": 8,
+  "active_groups": 2,
+  "shelf_fraction": 0.25,
+  "min_k": 4,
+  "mass_threshold": 0.85,
+  "mean_layer_rel_mse": 0.52195,
+  "overlay_mb": 9.0,
+  "train_seconds": 169.9,
+  "teacher_held_out": {
+    "perplexity": 18.7638,
+    "tokens_evaluated": 458,
+    "mean_unique_experts": 855.2,
+    "mean_working_set_pct": 83.52,
+    "per_domain_unique_experts": {
+      "eval_coding": 796,
+      "eval_reasoning": 926,
+      "eval_conversation": 962,
+      "eval_json": 737
+    }
+  },
+  "sommelier_native_held_out": {
+    "perplexity": 195.4701,
+    "tokens_evaluated": 458,
+    "mean_unique_experts": 497.0,
+    "mean_working_set_pct": 48.54,
+    "per_domain_unique_experts": {
+      "eval_coding": 430,
+      "eval_reasoning": 498,
+      "eval_conversation": 555,
+      "eval_json": 505
+    },
+    "mean_kl_vs_teacher": 3.06279,
+    "top1_agreement_vs_teacher": 0.3755,
+    "working_set_reduction_x": 1.721
+  }
+}

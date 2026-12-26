@@ -1,0 +1,97 @@
+{
+  "repo": "Qwen/Qwen3-Next-80B-A3B-Instruct",
+  "bottle_id": "amarone:2026-q4",
+  "version": "0.1.0",
+  "n_layers": 48,
+  "n_experts": 512,
+  "n_groups": 16,
+  "active_groups": 4,
+  "shelf_fraction": 0.25,
+  "min_k": 5,
+  "mass_threshold": 0.85,
+  "mean_layer_rel_mse": 0.52148,
+  "overlay_mb": 198.06,
+  "train_seconds": 424.1,
+  "teacher_held_out": {
+    "perplexity": 15.1104,
+    "tokens_evaluated": 419,
+    "mean_unique_experts": 7576.8,
+    "mean_working_set_pct": 30.83,
+    "per_domain_unique_experts": {
+      "eval_coding": 7420,
+      "eval_reasoning": 8620,
+      "eval_conversation": 7578,
+      "eval_json": 6689
+    }
+  },
+  "sommelier_native_held_out": {
+    "perplexity": 24.5466,
+    "tokens_evaluated": 419,
+    "mean_unique_experts": 4366.0,
+    "mean_working_set_pct": 17.77,
+    "per_domain_unique_experts": {
+      "eval_coding": 4431,
+      "eval_reasoning": 4623,
+      "eval_conversation": 4473,
+      "eval_json": 3937
+    },
+    "active_groups": 4,
+    "shelf_fraction": 0.25,
+    "mean_kl_vs_teacher": 0.75521,
+    "top1_agreement_vs_teacher": 0.6706,
+    "working_set_reduction_x": 1.735
+  },
+  "pareto_sweep_held_out": {
+    "shelves_8_of_16": {
+      "perplexity": 21.2982,
+      "tokens_evaluated": 419,
+      "mean_unique_experts": 5184.8,
+      "mean_working_set_pct": 21.1,
+      "per_domain_unique_experts": {
+        "eval_coding": 5143,
+        "eval_reasoning": 5769,
+        "eval_conversation": 5192,
+        "eval_json": 4635
+      },
+      "active_groups": 8,
+      "shelf_fraction": 0.5,
+      "mean_kl_vs_teacher": 0.55484,
+      "top1_agreement_vs_teacher": 0.7375,
+      "working_set_reduction_x": 1.461
+    },
+    "shelves_6_of_16": {
+      "perplexity": 22.5702,
+      "tokens_evaluated": 419,
+      "mean_unique_experts": 4841.5,
+      "mean_working_set_pct": 19.7,
+      "per_domain_unique_experts": {
+        "eval_coding": 5030,
+        "eval_reasoning": 5239,
+        "eval_conversation": 4820,
+        "eval_json": 4277
+      },
+      "active_groups": 6,
+      "shelf_fraction": 0.375,
+      "mean_kl_vs_teacher": 0.63558,
+      "top1_agreement_vs_teacher": 0.7136,
+      "working_set_reduction_x": 1.565
+    },
+    "shelves_4_of_16": {
+      "perplexity": 24.5466,
+      "tokens_evaluated": 419,
+      "mean_unique_experts": 4366.0,
+      "mean_working_set_pct": 17.77,
+      "per_domain_unique_experts": {
+        "eval_coding": 4431,
+        "eval_reasoning": 4623,
+        "eval_conversation": 4473,
+        "eval_json": 3937
+      },
+      "active_groups": 4,
+      "shelf_fraction": 0.25,
+      "mean_kl_vs_teacher": 0.75521,
+      "top1_agreement_vs_teacher": 0.6706,
+      "working_set_reduction_x": 1.735
+    }
+  }
+}

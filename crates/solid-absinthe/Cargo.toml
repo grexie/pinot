@@ -1,0 +1,29 @@
+[package]
+name = "solid-absinthe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Absinthe — fruity-flavoured open-weight local image generation (Rectified-Flow Latent DiT + VAE + Q4_0 + WGSL) packaged as a native Solid plugin"
+
+[lib]
+name = "solid_absinthe"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = ["native"]
+native = ["dep:solid-native-abi"]
+wgpu = ["native"]
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+solid-pinot-core.workspace = true
+miniz_oxide = "0.8"
+solid-native-abi = { workspace = true, optional = true }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+solid-gpu.workspace = true

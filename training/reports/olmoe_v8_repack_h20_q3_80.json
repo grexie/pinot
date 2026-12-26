@@ -1,0 +1,18 @@
+{
+  "src_path": "~/.solid/sommelier/olmoe-1b-7b__0.1.0-q4.clustered.pinot",
+  "dst_path": "~/.solid/sommelier/olmoe_v8_h20_q3_80.pinot",
+  "hot_fraction": 0.2,
+  "warm_q3_fraction": 0.8,
+  "guard_boundary_layers": false,
+  "hessian_weighted": true,
+  "total_experts": 1024,
+  "q4_hot_experts": 208,
+  "q3_warm_experts": 816,
+  "q2_cold_experts": 0,
+  "hot_mass_covered_on_train": 0.47854166666751,
+  "q4_or_q3_mass_covered_on_train": 1.0,
+  "src_expert_bytes": 4026531840,
+  "dst_expert_bytes": 3063939072,
+  "compression_ratio": 1.3141683778234086,
+  "elapsed_secs": 37.260363
+}

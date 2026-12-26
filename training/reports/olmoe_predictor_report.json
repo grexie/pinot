@@ -1,0 +1,26 @@
+{
+  "predictor_path": "~/.solid/sommelier/olmoe_pred.bin",
+  "n_params": 93120,
+  "fp16_mb": 0.178,
+  "f32_mb": 0.355,
+  "lookahead": 1,
+  "train_examples": 11100,
+  "heldout_examples": 15480,
+  "train_metrics": {
+    "recall_at_8": 0.7228,
+    "precision_at_8": 0.7228,
+    "recall_at_16": 0.9191,
+    "precision_at_16": 0.4596,
+    "recall_at_24": 0.9674,
+    "precision_at_24": 0.3225
+  },
+  "heldout_metrics": {
+    "recall_at_8": 0.6012,
+    "precision_at_8": 0.6012,
+    "recall_at_16": 0.7968,
+    "precision_at_16": 0.3984,
+    "recall_at_24": 0.8783,
+    "precision_at_24": 0.2928
+  },
+  "train_seconds": 10.3
+}

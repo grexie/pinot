@@ -1,0 +1,97 @@
+{
+  "bottle": "~/.solid/sommelier/amarone_v8_h20_q3_80.pinot",
+  "cache_capacity_q4_equiv": 2560,
+  "direct_io_nocache": true,
+  "mean_decode_tok_s": 5.4212383525847265,
+  "pass_rate_pct": 100.0,
+  "policy": "lru",
+  "routing": "sparse-p88",
+  "swap_delta_mb": 0.0,
+  "swap_end_mb": 1885.12,
+  "swap_start_mb": 1909.12,
+  "tasks": [
+    {
+      "compiled": true,
+      "decode_tok_s": 5.8239762824694985,
+      "error": "",
+      "generated_tokens": 113,
+      "id": "is_prime",
+      "passed": true
+    },
+    {
+      "compiled": true,
+      "decode_tok_s": 5.449017689350852,
+      "error": "",
+      "generated_tokens": 126,
+      "id": "binary_search",
+      "passed": true
+    },
+    {
+      "compiled": true,
+      "decode_tok_s": 6.242295652809216,
+      "error": "",
+      "generated_tokens": 56,
+      "id": "gcd",
+      "passed": true
+    },
+    {
+      "compiled": true,
+      "decode_tok_s": 5.599447413759831,
+      "error": "",
+      "generated_tokens": 111,
+      "id": "is_balanced",
+      "passed": true
+    },
+    {
+      "compiled": true,
+      "decode_tok_s": 6.629443831937207,
+      "error": "",
+      "generated_tokens": 116,
+      "id": "rle_encode",
+      "passed": true
+    },
+    {
+      "compiled": true,
+      "decode_tok_s": 5.702510527544001,
+      "error": "",
+      "generated_tokens": 101,
+      "id": "fib",
+      "passed": true
+    },
+    {
+      "compiled": true,
+      "decode_tok_s": 5.042673190394985,
+      "error": "",
+      "generated_tokens": 168,
+      "id": "merge_sorted",
+      "passed": true
+    },
+    {
+      "compiled": true,
+      "decode_tok_s": 5.622463577851761,
+      "error": "",
+      "generated_tokens": 118,
+      "id": "transpose",
+      "passed": true
+    },
+    {
+      "compiled": true,
+      "decode_tok_s": 5.781419143956386,
+      "error": "",
+      "generated_tokens": 117,
+      "id": "longest_common_prefix",
+      "passed": true
+    },
+    {
+      "compiled": true,
+      "decode_tok_s": 4.244095866890829,
+      "error": "",
+      "generated_tokens": 160,
+      "id": "roman_to_int",
+      "passed": true
+    }
+  ],
+  "tasks_compiled": 10,
+  "tasks_passed": 10,
+  "tasks_total": 10
+}

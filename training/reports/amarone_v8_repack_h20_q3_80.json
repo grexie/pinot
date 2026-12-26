@@ -1,0 +1,18 @@
+{
+  "src_path": "~/.solid/sommelier/amarone__0.1.0-q4.pinot",
+  "dst_path": "~/.solid/sommelier/amarone_v8_h20_q3_80.pinot",
+  "hot_fraction": 0.2,
+  "warm_q3_fraction": 0.8,
+  "guard_boundary_layers": true,
+  "hessian_weighted": true,
+  "total_experts": 24576,
+  "q4_hot_experts": 4896,
+  "q3_warm_experts": 19680,
+  "q2_cold_experts": 0,
+  "hot_mass_covered_on_train": 0.6785238799667396,
+  "q4_or_q3_mass_covered_on_train": 1.0,
+  "src_expert_bytes": 48318382080,
+  "dst_expert_bytes": 36710645760,
+  "compression_ratio": 1.3161953727506426,
+  "elapsed_secs": 326.127044583
+}

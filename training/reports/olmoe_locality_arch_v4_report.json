@@ -1,0 +1,176 @@
+{
+  "experiment": "sommelier_native_locality_trained_architecture",
+  "repo": "allenai/OLMoE-1B-7B-0924-Instruct",
+  "bottle_id": "olmoe-sommelier-native:2026-q4",
+  "version": "0.1.0",
+  "n_groups": 8,
+  "target_active_groups": 2,
+  "steps": 90,
+  "grad_accum": 2,
+  "train_seconds": 248.4,
+  "teacher_held_out": {
+    "perplexity": 18.7638,
+    "tokens_evaluated": 458,
+    "mean_unique_experts": 855.2,
+    "mean_working_set_pct": 83.52,
+    "per_domain_unique_experts": {
+      "eval_coding": 796,
+      "eval_reasoning": 926,
+      "eval_conversation": 962,
+      "eval_json": 737
+    }
+  },
+  "frozen_expert_2of8_held_out": {
+    "perplexity": 49.6679,
+    "tokens_evaluated": 458,
+    "mean_unique_experts": 512.5,
+    "mean_working_set_pct": 50.05,
+    "per_domain_unique_experts": {
+      "eval_coding": 497,
+      "eval_reasoning": 573,
+      "eval_conversation": 553,
+      "eval_json": 427
+    },
+    "mean_kl_vs_teacher": 1.50629,
+    "top1_agreement_vs_teacher": 0.5087,
+    "working_set_reduction_x": 1.669
+  },
+  "locality_trained_held_out": {
+    "shelves_2of8_25pct": {
+      "perplexity": 53.4097,
+      "tokens_evaluated": 458,
+      "mean_unique_experts": 419.8,
+      "mean_working_set_pct": 40.99,
+      "per_domain_unique_experts": {
+        "eval_coding": 414,
+        "eval_reasoning": 422,
+        "eval_conversation": 458,
+        "eval_json": 385
+      },
+      "active_groups": 2,
+      "shelf_fraction": 0.25,
+      "mean_kl_vs_teacher": 1.83719,
+      "top1_agreement_vs_teacher": 0.4716,
+      "working_set_reduction_x": 2.037
+    },
+    "shelves_2of8_25pct_sparse": {
+      "perplexity": 57.2522,
+      "tokens_evaluated": 458,
+      "mean_unique_experts": 397.2,
+      "mean_working_set_pct": 38.79,
+      "per_domain_unique_experts": {
+        "eval_coding": 375,
+        "eval_reasoning": 409,
+        "eval_conversation": 439,
+        "eval_json": 366
+      },
+      "active_groups": 2,
+      "shelf_fraction": 0.25,
+      "mean_kl_vs_teacher": 1.93189,
+      "top1_agreement_vs_teacher": 0.4672,
+      "working_set_reduction_x": 2.153
+    },
+    "shelves_3of8_37pct": {
+      "perplexity": 40.1039,
+      "tokens_evaluated": 458,
+      "mean_unique_experts": 546.5,
+      "mean_working_set_pct": 53.37,
+      "per_domain_unique_experts": {
+        "eval_coding": 532,
+        "eval_reasoning": 552,
+        "eval_conversation": 565,
+        "eval_json": 537
+      },
+      "active_groups": 3,
+      "shelf_fraction": 0.375,
+      "mean_kl_vs_teacher": 1.57578,
+      "top1_agreement_vs_teacher": 0.5153,
+      "working_set_reduction_x": 1.565
+    },
+    "shelves_4of8_50pct": {
+      "perplexity": 38.3602,
+      "tokens_evaluated": 458,
+      "mean_unique_experts": 619.8,
+      "mean_working_set_pct": 60.52,
+      "per_domain_unique_experts": {
+        "eval_coding": 601,
+        "eval_reasoning": 649,
+        "eval_conversation": 653,
+        "eval_json": 576
+      },
+      "active_groups": 4,
+      "shelf_fraction": 0.5,
+      "mean_kl_vs_teacher": 1.52354,
+      "top1_agreement_vs_teacher": 0.5415,
+      "working_set_reduction_x": 1.38
+    }
+  },
+  "bottle_export": {
+    "bottle_path": "/opt/ml/input/somm_loc_work/olmoe-sommelier-native__0.1.0-q4.pinot",
+    "size_gb": 4.036,
+    "max_q4_rms": 0.00235,
+    "export_seconds": 79.9
+  },
+  "training_history": [
+    {
+      "step": 1,
+      "active_groups": 4,
+      "kl": 0.153,
+      "ce": 0.6806
+    },
+    {
+      "step": 10,
+      "active_groups": 4,
+      "kl": 1.4554,
+      "ce": 3.8622
+    },
+    {
+      "step": 20,
+      "active_groups": 2,
+      "kl": 3.1183,
+      "ce": 5.197
+    },
+    {
+      "step": 30,
+      "active_groups": 2,
+      "kl": 2.3766,
+      "ce": 4.9847
+    },
+    {
+      "step": 40,
+      "active_groups": 2,
+      "kl": 2.5508,
+      "ce": 4.8363
+    },
+    {
+      "step": 50,
+      "active_groups": 2,
+      "kl": 2.8856,
+      "ce": 5.1754
+    },
+    {
+      "step": 60,
+      "active_groups": 2,
+      "kl": 1.8451,
+      "ce": 4.1867
+    },
+    {
+      "step": 70,
+      "active_groups": 2,
+      "kl": 1.5833,
+      "ce": 3.7071
+    },
+    {
+      "step": 80,
+      "active_groups": 2,
+      "kl": 1.4957,
+      "ce": 4.0085
+    },
+    {
+      "step": 90,
+      "active_groups": 2,
+      "kl": 1.3734,
+      "ce": 3.8631
+    }
+  ]
+}

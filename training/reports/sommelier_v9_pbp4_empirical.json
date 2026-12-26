@@ -1,0 +1,133 @@
+{
+  "bottle": "~/.solid/sommelier/amarone__0.1.0-q4.pinot",
+  "hessian_weighted": true,
+  "model_id": "amarone:2026-q4",
+  "pbp4_variants": [
+    {
+      "config": "pbp4_pure_q4_g100",
+      "gamma_q2": 1.0,
+      "gamma_q3": 1.0,
+      "level_2_base_2_50bpp": {
+        "cosine": 0.93543,
+        "rel_hessian_mse_pct": 13.806,
+        "rmse": 0.007
+      },
+      "level_3_plus1_3_50bpp": {
+        "cosine": 0.98463,
+        "rel_hessian_mse_pct": 3.154,
+        "rmse": 0.003381
+      },
+      "level_4_plus2_4_50bpp": {
+        "cosine": 0.99716,
+        "rel_hessian_mse_pct": 0.528,
+        "rmse": 0.001456
+      },
+      "level_weights": [
+        1.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "config": "pbp4_joint_g100",
+      "gamma_q2": 1.0,
+      "gamma_q3": 1.0,
+      "level_2_base_2_50bpp": {
+        "cosine": 0.94029,
+        "rel_hessian_mse_pct": 11.77,
+        "rmse": 0.006654
+      },
+      "level_3_plus1_3_50bpp": {
+        "cosine": 0.98527,
+        "rel_hessian_mse_pct": 2.811,
+        "rmse": 0.00331
+      },
+      "level_4_plus2_4_50bpp": {
+        "cosine": 0.9962,
+        "rel_hessian_mse_pct": 0.761,
+        "rmse": 0.001708
+      },
+      "level_weights": [
+        0.44999998807907104,
+        0.4000000059604645,
+        0.15000000596046448
+      ]
+    },
+    {
+      "config": "pbp4_joint_shrink_90_96",
+      "gamma_q2": 0.8999999761581421,
+      "gamma_q3": 0.9599999785423279,
+      "level_2_base_2_50bpp": {
+        "cosine": 0.93956,
+        "rel_hessian_mse_pct": 11.611,
+        "rmse": 0.006623
+      },
+      "level_3_plus1_3_50bpp": {
+        "cosine": 0.98527,
+        "rel_hessian_mse_pct": 2.842,
+        "rmse": 0.003327
+      },
+      "level_4_plus2_4_50bpp": {
+        "cosine": 0.9965,
+        "rel_hessian_mse_pct": 0.693,
+        "rmse": 0.001617
+      },
+      "level_weights": [
+        0.44999998807907104,
+        0.4000000059604645,
+        0.15000000596046448
+      ]
+    },
+    {
+      "config": "pbp4_joint_shrink_88_95",
+      "gamma_q2": 0.8799999952316284,
+      "gamma_q3": 0.949999988079071,
+      "level_2_base_2_50bpp": {
+        "cosine": 0.9391,
+        "rel_hessian_mse_pct": 11.726,
+        "rmse": 0.006661
+      },
+      "level_3_plus1_3_50bpp": {
+        "cosine": 0.98522,
+        "rel_hessian_mse_pct": 2.869,
+        "rmse": 0.003344
+      },
+      "level_4_plus2_4_50bpp": {
+        "cosine": 0.99652,
+        "rel_hessian_mse_pct": 0.693,
+        "rmse": 0.001616
+      },
+      "level_weights": [
+        0.44999998807907104,
+        0.4000000059604645,
+        0.15000000596046448
+      ]
+    }
+  ],
+  "sample_layers": [
+    0,
+    3,
+    12,
+    24,
+    36,
+    47
+  ],
+  "slabs_evaluated": 48,
+  "standalone_q2_g64_2_50bpp": {
+    "cosine": 0.9446,
+    "rel_hessian_mse_pct": 10.061,
+    "rmse": 0.006346
+  },
+  "standalone_q3_g64_3_50bpp": {
+    "cosine": 0.9859,
+    "rel_hessian_mse_pct": 2.603,
+    "rmse": 0.003235
+  },
+  "storage_comparison_gb": {
+    "q4_0_5_00bpp": 45.0,
+    "v8_h20_q3_80_mixed": 34.2,
+    "v9_pbp4_base_q2_2_50bpp": 22.5,
+    "v9_pbp4_full_q4_4_50bpp": 40.5,
+    "v9_pbp4_plus_q3_3_50bpp": 31.5
+  }
+}

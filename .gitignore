@@ -1,0 +1,16 @@
+**/target/
+**/*.solid
+*.pinot
+*.pino
+*.firewater
+*.absinthe
+*.bin
+*.safetensors
+*.pt
+*.tar.gz
+*.zip
+training/output/
+.DS_Store
+__pycache__/
+*.pyc
+.env

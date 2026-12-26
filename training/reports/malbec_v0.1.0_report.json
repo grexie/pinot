@@ -1,0 +1,77 @@
+{
+  "model": "Pinot Malbec 7B v0.1.0",
+  "bottle_id": "malbec:2026-q4",
+  "version": "0.1.0",
+  "base_model": "Qwen/Qwen2.5-7B-Instruct",
+  "train_seconds": 3470.0,
+  "sft_dialogues": 472,
+  "export": {
+    "id": "malbec:2026-q4",
+    "version": "0.1.0",
+    "display_name": "Pinot Malbec 7B v0.1.0",
+    "file": "malbec__2026-q4.pinot",
+    "size_mb": 6263.88,
+    "rope_theta": 1000000.0,
+    "max_q4_rms": 0.00335,
+    "sha256": "d6da85c0ef4e9e3225d2327a7d8d0eae408e792b17608d594283c570fe0ba898"
+  },
+  "benchmarks": {
+    "base_bf16_unmodified": {
+      "tag": "base_bf16_unmodified",
+      "humaneval": {
+        "passed": 32,
+        "total": 40,
+        "pass_at_1": 0.8
+      },
+      "gsm8k": {
+        "correct": 33,
+        "total": 50,
+        "accuracy": 0.66
+      },
+      "tool_calling": {
+        "passed": 3,
+        "total": 3,
+        "accuracy": 1.0
+      },
+      "eval_seconds": 1097.8
+    },
+    "malbec_v0_1_0_bf16": {
+      "tag": "malbec_v0.1.0_bf16",
+      "humaneval": {
+        "passed": 33,
+        "total": 40,
+        "pass_at_1": 0.825
+      },
+      "gsm8k": {
+        "correct": 38,
+        "total": 50,
+        "accuracy": 0.76
+      },
+      "tool_calling": {
+        "passed": 3,
+        "total": 3,
+        "accuracy": 1.0
+      },
+      "eval_seconds": 988.0
+    },
+    "malbec_v0_1_0_shipped_q4": {
+      "tag": "malbec_v0.1.0_shipped_q4",
+      "humaneval": {
+        "passed": 34,
+        "total": 40,
+        "pass_at_1": 0.85
+      },
+      "gsm8k": {
+        "correct": 36,
+        "total": 50,
+        "accuracy": 0.72
+      },
+      "tool_calling": {
+        "passed": 3,
+        "total": 3,
+        "accuracy": 1.0
+      },
+      "eval_seconds": 982.0
+    }
+  }
+}

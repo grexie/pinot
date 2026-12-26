@@ -1,0 +1,18 @@
+{
+  "src_path": "~/.solid/sommelier/shiraz__0.1.0-q4.clustered.pinot",
+  "dst_path": "~/.solid/sommelier/shiraz_v8_h20_q3_80.pinot",
+  "hot_fraction": 0.2,
+  "warm_q3_fraction": 0.8,
+  "guard_boundary_layers": false,
+  "hessian_weighted": true,
+  "total_experts": 6144,
+  "q4_hot_experts": 1248,
+  "q3_warm_experts": 4896,
+  "q2_cold_experts": 0,
+  "hot_mass_covered_on_train": 0.5387234962810229,
+  "q4_or_q3_mass_covered_on_train": 1.0,
+  "src_expert_bytes": 18119393280,
+  "dst_expert_bytes": 13787725824,
+  "compression_ratio": 1.3141683778234086,
+  "elapsed_secs": 130.752235292
+}

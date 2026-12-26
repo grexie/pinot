@@ -1,0 +1,101 @@
+{
+  "release": "Sommelier v8",
+  "date": "2026-12-26",
+  "distribution": {
+    "protocol": "BitTorrent v2 (solid-bt2)",
+    "primary_seed": "Community BitTorrent v2 seed ($0 cloud egress)",
+    "bandwidth_cap_mbps": 2.0,
+    "architecture": "Grexie AI frontend -> user self-hosted Pinot/Sommelier instance"
+  },
+  "reproducible_benchmark_script": "scripts/bench_sommelier_v8.sh",
+  "amarone_v8_8_gate_scorecard": {
+    "held_out_ppl_ratio_vs_q4": 1.0382,
+    "held_out_kl_vs_q4": 0.036,
+    "live_speculative_tok_s": 10.69,
+    "expert_cache_gib": 4.686,
+    "additional_swap_mb": 0.0,
+    "rustc_coding_pass_rate_pct": 100.0,
+    "q4_teacher_rustc_coding_pass_rate_pct": 90.0,
+    "exact_greedy_parity": true,
+    "additional_cloud_spend_usd": 0.0,
+    "all_8_gates_passed": true
+  },
+  "cellar_bottles": [
+    {
+      "slug": "amarone_v8_h20_q3_80",
+      "bottle_id": "amarone:2026-q4",
+      "format": "SOMM01",
+      "filename": "amarone_v8_h20_q3_80.pinot",
+      "local_path": "~/.solid/sommelier/amarone_v8_h20_q3_80.pinot",
+      "description": "Pinot Amarone 80B-A3B (Sommelier v8 Release: 20% Hot Q4_0 + 80% Hessian Q3_G64, 0% Q2)",
+      "size_bytes": 38402809856,
+      "size_gib": 35.765,
+      "header_sha256": "1b5ff14908fadd82fde933c378855c780bcfc9d906bfb3d1c2046cdb087d9fc4",
+      "expert_tiers": {
+        "q4": 4896,
+        "q3": 19680,
+        "q2": 0
+      },
+      "recommended_routing": "sparse-p88",
+      "recommended_cap_16gb_m2": 2560,
+      "recommended_spec_k": 7,
+      "bt2_seed_hours_1_peer_at_2mbps": 42.67
+    },
+    {
+      "slug": "shiraz_v8_h20_q3_80",
+      "bottle_id": "shiraz:2026-q4",
+      "format": "SOMM01",
+      "filename": "shiraz_v8_h20_q3_80.pinot",
+      "local_path": "~/.solid/sommelier/shiraz_v8_h20_q3_80.pinot",
+      "description": "Pinot Shiraz 30B-A3B (Sommelier v8 Release: 20% Hot Q4_0 + 80% Hessian Q3_G64, 0% Q2)",
+      "size_bytes": 14803812352,
+      "size_gib": 13.787,
+      "header_sha256": "b1d2de98200282048570f6700e0e035da35560fad82cc20dd0620213e741cb8c",
+      "expert_tiers": {
+        "q4": 1248,
+        "q3": 4896,
+        "q2": 0
+      },
+      "recommended_routing": "transparent",
+      "recommended_cap_16gb_m2": 1536,
+      "recommended_spec_k": 0,
+      "bt2_seed_hours_1_peer_at_2mbps": 16.45
+    },
+    {
+      "slug": "olmoe_v8_h20_q3_80",
+      "bottle_id": "olmoe-1b-7b:2026-q4",
+      "format": "SOMM01",
+      "filename": "olmoe_v8_h20_q3_80.pinot",
+      "local_path": "~/.solid/sommelier/olmoe_v8_h20_q3_80.pinot",
+      "description": "OLMoE 1B-7B (Sommelier v8 Reference: 20% Hot Q4_0 + 80% Hessian Q3_G64, 0% Q2)",
+      "size_bytes": 3371679744,
+      "size_gib": 3.14,
+      "header_sha256": "0136f9a136345e36c48642e1284d30ccb5712dfebb77a4781ebe8d202737c47f",
+      "expert_tiers": {
+        "q4": 208,
+        "q3": 816,
+        "q2": 0
+      },
+      "recommended_routing": "transparent",
+      "recommended_cap_16gb_m2": 192,
+      "recommended_spec_k": 0,
+      "bt2_seed_hours_1_peer_at_2mbps": 3.75
+    },
+    {
+      "slug": "riesling_draft_2026_q4",
+      "bottle_id": "riesling:2026-q4",
+      "format": "PINOT01",
+      "filename": "riesling__2026-q4.pinot",
+      "local_path": "~/.solid/cellar/riesling__2026-q4.pinot",
+      "description": "Pinot Riesling 500M Co-Resident GPU Speculative Draft (LmHeadQuant::Q4_0)",
+      "size_bytes": 500439170,
+      "size_gib": 0.466,
+      "header_sha256": "e85468bf5dcc41c9e1ee71018a13a8a9aed346198c05c3b81d632390af99a6fd",
+      "expert_tiers": null,
+      "recommended_routing": "dense",
+      "recommended_cap_16gb_m2": 0,
+      "recommended_spec_k": 0,
+      "bt2_seed_hours_1_peer_at_2mbps": 0.56
+    }
+  ]
+}

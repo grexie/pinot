@@ -1,0 +1,26 @@
+{
+  "predictor_path": "~/.solid/sommelier/shiraz_pred.bin",
+  "n_params": 223360,
+  "fp16_mb": 0.426,
+  "f32_mb": 0.852,
+  "lookahead": 1,
+  "train_examples": 29516,
+  "heldout_examples": 57340,
+  "train_metrics": {
+    "recall_at_8": 0.7084,
+    "precision_at_8": 0.7084,
+    "recall_at_16": 0.9358,
+    "precision_at_16": 0.4679,
+    "recall_at_24": 0.9812,
+    "precision_at_24": 0.3271
+  },
+  "heldout_metrics": {
+    "recall_at_8": 0.5408,
+    "precision_at_8": 0.5408,
+    "recall_at_16": 0.7411,
+    "precision_at_16": 0.3706,
+    "recall_at_24": 0.8331,
+    "precision_at_24": 0.2777
+  },
+  "train_seconds": 16.4
+}
